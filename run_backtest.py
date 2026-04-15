@@ -87,7 +87,7 @@ def main():
     # BACKTEST: Full period with RL scorer
     # ============================================
     config = StrategyConfig()
-    rl_scorer = RLConfidenceScorer(feature_dim=20, hidden_dim=64)
+    rl_scorer = RLConfidenceScorer(feature_dim=24, hidden_dim=64)
 
     logger.info("\n" + "=" * 70)
     logger.info("  TURTLE SOUP STRATEGY BACKTEST — FULL PERIOD (5 YEARS)")

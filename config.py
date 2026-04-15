@@ -53,14 +53,11 @@ class StrategyConfig:
     min_bars_between_trades: int = 8        # Cooldown
 
     # --- RL Confidence Scorer ---
-    # V7.2: Disabled. Set to 0.0 because the V6 audit showed the model has
-    # zero predictive power (-0.0095 PnL correlation, 8.3% WR in 0.8-1.0 band).
-    # Re-enable only after 500+ live trades AND positive correlation is proven.
     rl_enabled: bool = True
-    rl_min_confidence: float = 0.0          # V7.2: was 0.3 — effectively disabled
+    rl_min_confidence: float = 0.3
     rl_learning_rate: float = 0.001
     rl_hidden_dim: int = 64
-    rl_feature_dim: int = 20                # V7.2: was 24 — dropped 4 always-zero FVG/OB dims
+    rl_feature_dim: int = 24
 
     # --- OB/FVG support detection ---
     ob_filter: str = "atr"

@@ -27,7 +27,7 @@ class RLConfidenceScorer:
 
     def __init__(
         self,
-        feature_dim: int = 20,
+        feature_dim: int = 24,
         hidden_dim: int = 64,
         learning_rate: float = 0.001,
         gamma: float = 0.99,
@@ -221,17 +221,8 @@ class RLConfidenceScorer:
         
         with open(path, "r") as f:
             state = json.load(f)
-
-        # V7.2: guard against dimension mismatch (e.g. old 24-dim file vs new 20-dim net)
-        saved_W1 = np.array(state["W1"])
-        if saved_W1.shape[0] != self.feature_dim:
-            logger.warning(
-                f"RL model dim mismatch: saved feature_dim={saved_W1.shape[0]}, "
-                f"current feature_dim={self.feature_dim}. Starting fresh."
-            )
-            return False
-
-        self.W1 = saved_W1
+        
+        self.W1 = np.array(state["W1"])
         self.b1 = np.array(state["b1"])
         self.W2 = np.array(state["W2"])
         self.b2 = np.array(state["b2"])
@@ -327,14 +318,17 @@ def extract_rl_features(
         mom_20 * 100,                      # 10: 20-bar momentum
         zone_position,                     # 11: position in range [0,1]
         zone_class / 1.0,                  # 12: zone class
-        # V7.2: dropped FVG/OB slots (were 13-16, always zero for TS strategy)
-        liq_above_count / 20.0,            # 13: liquidity above
-        liq_below_count / 20.0,            # 14: liquidity below
-        recent_range,                      # 15: recent range vs ATR
-        recent_body,                       # 16: recent body vs ATR
-        s_trend,                           # 17: swing trend raw
-        i_trend,                           # 18: internal trend raw
-        float(i >= 1000),                  # 19: warmup indicator
+        fvg_bull_active / 10.0,            # 13: active bullish FVGs
+        fvg_bear_active / 10.0,            # 14: active bearish FVGs
+        ob_bull_active / 10.0,             # 15: active bullish OBs
+        ob_bear_active / 10.0,             # 16: active bearish OBs
+        liq_above_count / 20.0,            # 17: liquidity above
+        liq_below_count / 20.0,            # 18: liquidity below
+        recent_range,                      # 19: recent range vs ATR
+        recent_body,                       # 20: recent body vs ATR
+        s_trend,                           # 21: swing trend raw
+        i_trend,                           # 22: internal trend raw
+        float(i >= 1000),                  # 23: warmup indicator
     ], dtype=np.float64)
     
     return features

@@ -559,7 +559,9 @@ def scan_for_entry(state, symbol, ltf_candles, htf_candles, config, max_trades, 
         if deviation > 0.005:
             logger.info(f"  ⚠️  {symbol} skipped — drift {deviation*100:.2f}% > 0.5% "
                         f"(signal ${signal_price:.4f}, now ${current_price:.4f})")
-            state.setdefault("seen_signals", {})[symbol] = entry_ts
+            # V7.2.1 (Option 2): DON'T mark seen — let next 1-min poll retry.
+            # Price may snap back to signal zone within minutes. Existing
+            # bars_ago > 672 cutoff still prevents polling stale signals forever.
             continue
 
         balance = state["balance"]
@@ -770,8 +772,11 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=10):
                 hourly_metrics = PipelineMetrics()
 
             now_ts = int(time.time())
-            next_close = ((now_ts // ltf_config["seconds"]) + 1) * ltf_config["seconds"]
-            wait_seconds = max(next_close - now_ts + 15, 30)
+            # V7.2.1 (Option 2): 1-min polling instead of waiting for 15m bar close.
+            # Reduces drift between signal trigger and bot action from ~1.5% to ~0.1-0.4%.
+            # Allows P1 drift filter to pass most legitimate trades while still rejecting
+            # large gaps/spikes.
+            wait_seconds = 60
             logger.info(f"  Next scan in {wait_seconds:.0f}s\n")
             time.sleep(wait_seconds)
 

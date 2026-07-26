@@ -664,7 +664,9 @@ class TurtleSoupEngine:
                             # V8: ATR-buffered SL (was fixed 0.1% -> micro-SLs, inf sizing)
                             sl_price = setup.sweep_extreme - cfg.sl_atr_buffer * atr[i]
                             sl_distance = entry_price - sl_price
-                            if sl_distance <= 0 or sl_distance < entry_price * cfg.min_sl_distance_pct:
+                            if (sl_distance <= 0
+                                    or sl_distance < entry_price * cfg.min_sl_distance_pct
+                                    or sl_distance > entry_price * cfg.max_sl_distance_pct):
                                 metrics.entry_sl_invalid += 1
                                 continue
 
@@ -700,7 +702,9 @@ class TurtleSoupEngine:
                             # V8: ATR-buffered SL (was fixed 0.1%)
                             sl_price = setup.sweep_extreme + cfg.sl_atr_buffer * atr[i]
                             sl_distance = sl_price - entry_price
-                            if sl_distance <= 0 or sl_distance < entry_price * cfg.min_sl_distance_pct:
+                            if (sl_distance <= 0
+                                    or sl_distance < entry_price * cfg.min_sl_distance_pct
+                                    or sl_distance > entry_price * cfg.max_sl_distance_pct):
                                 metrics.entry_sl_invalid += 1
                                 continue
 

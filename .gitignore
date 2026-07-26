@@ -1,4 +1,4 @@
--e logs/
+logs/
 models/
 __pycache__/
 *.pyc

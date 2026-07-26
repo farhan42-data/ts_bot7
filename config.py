@@ -137,7 +137,7 @@ class StrategyConfig:
 class DataConfig:
     """Data paths and MTF configuration."""
     symbol: str = "BTCUSDT"
-    htf: str = "1h"
+    htf: str = "4h"     # V9 backtest used 4H bias; 1h available via --htf
     ltf: str = "15m"
     csv_15m: str = "data/btcusdt_15m_2021_2026.csv"
     csv_1h: str = "data/btcusdt_1hr_2021_2026.csv"

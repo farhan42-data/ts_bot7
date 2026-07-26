@@ -4,16 +4,50 @@ Optimised against the 238-trade live-paper report (`ts_report_20260614_0901.csv`
 with a full cost model: maker/taker fees on notional, limit-fill simulation,
 and venue capacity limits.
 
-## Replay result (same signals, realistic execution)
+## RETRACTION — the replay table previously here was invalid
 
-| Config | Return | Max DD | Calmar |
-|---|---|---|---|
-| V8 (market entry, no cost model) | +39% | -21.9% | 1.77 |
-| **V9 (limit entry, spot cap, SL band, throttles)** | **+92%** | **-9.9%** | **9.32** |
+An earlier version of this document led with a table claiming V9 returned +92%
+with a -9.9% drawdown and Calmar 9.32. **That was not a backtest and has been withdrawn.**
 
-The headline number people quote (+203%) was never collectible: 71% of those
-trades required more notional than the account held, and fees were charged on
-PnL instead of notional. V9 numbers are what a real $500 account can actually take.
+It was produced by replaying the 238 recorded trade outcomes from
+`ts_report_20260614_0901.csv` under new position sizing and fees. But V9 changes
+both the entry price (limit at the zone) and the stop placement (0.3xATR), which
+changes *which trades win and lose* — the exact column the replay held frozen.
+The "limit orders select better trades" claim underneath it was also confounded:
+the fill flag was a proxy for stop width (median 0.20% vs 3.07%), chi-square
+p = 0.083, and 67% of the subset PnL came from 10 trades.
+
+## Measured result (real backtest)
+
+Engine executed over 178,202 real BTCUSDT 15m bars, Jan 2021 - Jan 2026.
+$500 start, spot, 4H HTF bias, fees on notional, sequential compounding.
+
+```
+Final $809 (+61.8% over 5 years)    Max DD -36.5%
+484 trades    WR 29.3%    PF 1.17    Calmar 1.69    fees $100
+```
+
+Year by year (parameters fixed throughout, no refitting):
+
+| Year | n | WR | PF | PnL | Equity |
+|---|---|---|---|---|---|
+| 2021 | 150 | 23.3% | 0.96 | -$27 | $473 |
+| 2022 | 22 | 18.2% | 0.52 | -$23 | $450 |
+| 2023 | 0 | - | - | - | no trades |
+| 2024 | 69 | 39.1% | 1.92 | +$127 | $577 |
+| 2025 | 220 | 29.1% | 1.05 | +$45 | $622 |
+| 2026 | 23 | 52.2% | 3.22 | +$187 | $809 |
+
+Two losing years. All profit sits in 2024-2026. Split: 2021-2023 PF 0.93,
+2024-2026 PF 1.33. Thin, regime-dependent edge — not a validated money machine.
+
+**Ablation.** Removing the equity throttles turns the same system into
+-90.1% with a -92.6% drawdown. The throttles are load-bearing.
+Risk sizing: 2% gives the best Calmar; 5% makes the system negative.
+
+Caveats: single symbol (BTC is the hardest/most efficient pair the bot trades),
+and the paper fill model assumes a wick touch fills a resting limit order, which
+is optimistic versus a real order book.
 
 ## What changed
 

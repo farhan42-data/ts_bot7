@@ -1,3 +1,89 @@
+# Turtle Soup V9.1 — Look-ahead removal
+
+## The signal chain was reading the future
+
+`detect_pivots()` stored a pivot at index `i - size` but only discovered it at
+bar `i`. Every consumer that scans the pivot arrays while iterating forward —
+`detect_structure`, `build_liquidity_levels`, `compute_trailing_extremes` — read
+each level up to `size` bars before it existed: 20 bars on LTF swings, 5 on
+internal, 5x4h on HTF bias. A PineScript mis-port: Pine updates pivot state at
+the detection bar, this updated it at the pivot bar.
+
+Fixed by publishing each pivot at its confirmation bar, carrying the price from
+its own bar (`causal_pivots=True`). Proven by prefix-invariance tests in
+`test_causality.py`: for a causal function, truncating the future cannot change
+the past. The causal path passes; the legacy path fails in pivots, structure
+trend, HTF bias and trailing extremes.
+
+**Cost of the fix** (BTCUSDT 15m, 2021-01→2026-01, 178,203 bars):
+
+| | trades | return | max DD | PF |
+|---|---|---|---|---|
+| leaky (old) | 1396 | +397.8% | -46.1% | 1.25 |
+| **causal (new baseline)** | **1534** | **+177.8%** | **-43.9%** | **1.15** |
+
+The leak was worth about half the return. Everything previously reported by this
+repo was inflated by it.
+
+## Also corrected
+
+- **Harness discarded exit slippage.** PnL came from `risk_reward` / `-1` rather
+  than realized fill prices. Now `realized_r`, derived from actual exits.
+- **`peak_balance` was never seeded** (`run_live.py`). It stayed 0, so the first
+  losing trade latched the peak to the post-loss balance and the -12%/-18%
+  drawdown throttles measured from a depressed reference and fired late. The
+  backtest seeded it correctly, so it validated a throttle live did not have.
+- **RL replay contamination** — `record_trade()` inside `engine.run()` retrained
+  on the whole bar history every scan. Now behind `train_on_replay` (default
+  False); offline training opts in.
+- **State persistence** — `DATA_DIR` env var, atomic writes, legacy-path
+  migration. Set `DATA_DIR=/data` on a Railway volume.
+- **MFE/MAE in the backtest** — excursions were live-only, so trade management
+  could not be evaluated on history at all.
+
+## Diagnosis of the two losing years
+
+Breakeven WR for a fixed target R is `1/(1+R)`. R=3 hard-codes a 25.0%
+requirement. The losing years are exactly the years WR fell below it: 2021
+23.6%, 2022 22.2%. Every profitable year is above. It is not a give-back
+problem — losers reaching >=1R is 38.3% in 2021-22 vs 39.1% in 2023-26, i.e.
+constant across regimes.
+
+## Trade management: measured, and mostly a negative result
+
+Partial exit at +1R, 7 symbols, 2021-01→2026-01:
+
+- **keep the original stop**: max DD -7.4pts (6/7 improved), PF +0.01 (a wash),
+  per-trade R dispersion -30% (7/7). A variance and drawdown reduction, not an
+  edge improvement.
+- **move stop to breakeven**: PF -0.06, worse on 5/7. On BTC it beat baseline
+  in-sample (+42.2% vs +8.1%) and then lost out-of-sample (+77.7% vs +253.4%).
+  Selected on IS, failed OOS. **Rejected.**
+- **longs only**: better on BTC/ETH, worse on BNB/SOL/ADA/DOGE. The "shorts have
+  no edge" reading was a BTC artifact. **Rejected.**
+
+Partials ship disabled (`partial_exit_r=0.0`). Enabling is a risk-preference
+call, not a free win.
+
+## Honest statement of the edge
+
+On BTC and ETH the per-trade expectancy is **not** statistically distinguishable
+from zero at 95% on ~1,600 trades (BTC +0.078 ± 0.089, ETH +0.069 ± 0.086). It
+is significant on BNB/SOL/XRP/ADA/DOGE. Thin, regime-dependent, and unproven on
+the two most liquid pairs.
+
+## Still open
+
+- Backtests run **without** the RL filter; live runs **with** it. The filter has
+  never been shown to add value and its training signal was contaminated.
+  Recommend disabling it live until it can be validated.
+- Limit-order fill and TTL expiry exist only in `run_live.py`. No backtest here
+  validates the fill rate, so V9's headline change remains unvalidated.
+- Nothing coordinates correlated positions. Per-symbol runs each assume a
+  private $500 balance and overstate portfolio capacity.
+
+---
+
 # Turtle Soup V9 — Execution Rebuild
 
 Optimised against the 238-trade live-paper report (`ts_report_20260614_0901.csv`)

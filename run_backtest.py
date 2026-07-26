@@ -51,7 +51,8 @@ def run_single_backtest(config, htf_df, ltf_df, rl_scorer=None, title=""):
     """Run a single backtest configuration."""
     htf_df, ltf_df = align_data(htf_df, ltf_df)
 
-    strategy = TurtleSoupEngine(config, rl_scorer=rl_scorer)
+    # Offline training run: replay learning is intentional here.
+    strategy = TurtleSoupEngine(config, rl_scorer=rl_scorer, train_on_replay=True)
 
     ltf_ts = ltf_df.index.values.astype(np.int64) // 10**9
     htf_ts = htf_df.index.values.astype(np.int64) // 10**9

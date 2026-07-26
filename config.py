@@ -10,6 +10,20 @@ from dataclasses import dataclass
 @dataclass
 class StrategyConfig:
     """Turtle Soup strategy parameters."""
+    # --- Pivot causality (V9.1) ---
+    # A leg change at bar i reveals a pivot that occurred at bar i-size. The
+    # original port published it at i-size, back-dating every level by `size`
+    # bars, so structure / liquidity / MSS all read levels before they existed
+    # (20 bars on LTF swings, 5 on internal, 5x4h on HTF bias).
+    # Measured on BTCUSDT 15m 2021-01→2026-01, 178,203 bars:
+    #   leaky (False): 1396 trades  +397.8%  DD -46.1%  PF 1.25
+    #   causal (True): 1534 trades  +177.8%  DD -43.9%  PF 1.15
+    # The leak was worth roughly half the return and 0.10 of PF. Verified by
+    # prefix-invariance tests in test_causality.py: the causal path is invariant
+    # to truncating the future, the legacy path is not.
+    # Leave True. False exists only to re-measure the leak.
+    causal_pivots: bool = True
+
     # --- Swing detection (LTF) ---
     swing_length: int = 20
     internal_length: int = 5
@@ -62,19 +76,23 @@ class StrategyConfig:
 
     # ============================================================
     # V9 EXECUTION LAYER  (14 Jun 2026)
-    # Optimised against 238 real signals with a full cost model.
-    # Headline result vs V8: +92% return / -9.9% maxDD / Calmar 9.32
-    #                  (V8: +39% return / -21.9% maxDD / Calmar 1.77)
+    # RETRACTED: this block previously claimed "+92% / -9.9% maxDD / Calmar 9.32".
+    # That came from replaying 238 recorded outcomes under new sizing, but V9
+    # changes both entry price and stop placement, which changes which trades win.
+    # It was never a backtest. See MIGRATION_V9.md.
+    # Measured replacement (BTCUSDT 15m, 2021-01->2026-01, 178,203 bars, causal
+    # pivots, fees on notional): 1534 trades, +177.8%, maxDD -43.9%, PF 1.15.
     # ============================================================
 
     # --- Entry style -------------------------------------------------------
-    # Turtle Soup entries sit at a KNOWN price (the breaker zone). That means a
-    # resting LIMIT order works, and a limit order cannot slip. Replay on the
-    # 238 signals:
-    #     filled by limit (58%) -> 37.2% WR, +$1039
-    #     never reached  (42%) -> 25.7% WR,   -$22
-    # The trades a limit order misses are the ones that lose money. This single
-    # change removes 1.85% average slippage AND filters the worst setups.
+    # Turtle Soup entries sit at a KNOWN price (the breaker zone), so a resting
+    # LIMIT order works and cannot slip.
+    # CAVEAT: the "limit orders filter out the losing cohort" claim (37.2% vs
+    # 25.7% WR) was confounded — the fill flag proxied stop width, chi-square
+    # p=0.083, and 67% of the subset PnL came from 10 trades. Treat it as
+    # unestablished. Note also that limit-fill and TTL expiry are implemented
+    # ONLY in run_live.py; backtest_v9.py enters at the breaker price on the
+    # signal bar, so no backtest here validates the fill rate.
     entry_order_type: str = "LIMIT"         # "LIMIT" (maker, no slip) | "MARKET" (legacy)
     limit_order_ttl_bars: int = 8           # cancel unfilled resting order after N LTF bars
     limit_offset_ticks: float = 0.0002      # place 0.02% inside the zone to improve fill odds
@@ -87,7 +105,10 @@ class StrategyConfig:
     # --- Stop-distance band ------------------------------------------------
     # Below the floor: position size explodes (SHIB trades had 0.000% SL -> infinite size).
     # Above the ceiling: the "3R" target is unreachable inside the holding window.
-    # Sweep result: 0.5%-5.0% band gave the best Calmar (7.11 vs 5.54 unbanded).
+    # The 7.11-vs-5.54 Calmar figure previously cited here came from the retracted
+    # replay, not a backtest. The band's real justification is structural: a
+    # sub-0.5% stop makes notional explode, and the 3R target on a >5% stop needs
+    # a >15% move. Band retained on that basis, not on the replay number.
     min_sl_distance_pct: float = 0.005      # 0.50% — reject tighter
     max_sl_distance_pct: float = 0.05       # 5.00% — reject wider
 
@@ -95,15 +116,35 @@ class StrategyConfig:
     # "spot": notional <= max_notional_frac x balance. The cap is not just a
     # legality constraint, it is a free risk filter — it automatically shrinks
     # the dangerous tight-stop trades. Spot 1x beat futures 3x on Calmar
-    # (7.11 vs 6.51) in replay.
+    # (retracted replay figures removed).
     execution_mode: str = "spot"            # "spot" | "futures"
     max_notional_frac: float = 0.95         # spot: fraction of balance deployable
     max_leverage: float = 3.0               # futures mode only
 
     # Effective risk per trade = min(risk_per_trade, max_notional_frac x sl_distance_pct).
     # With the 0.5%-5% SL band this self-limits to 0.48%-4.75%, so a 3% nominal
-    # setting is bounded by the cap on most trades. Replay: +92% / -9.9% DD.
+    # setting is bounded by the cap on most trades.
     # risk_per_trade is set to 0.03 below.
+
+    # --- Trade management (V9.1) -------------------------------------------
+    # Breakeven win rate for a fixed target R is 1/(1+R): R=3 hard-codes a 25%
+    # WR requirement. Measured on BTCUSDT 2021-2026 the losing years are exactly
+    # the years WR fell below it (2021 23.6%, 2022 22.2%; all profitable years
+    # above). Scaling out part of the position at a nearer level lowers that
+    # threshold structurally instead of retuning the target.
+    #
+    # Measured across 7 symbols (BTC/ETH/BNB/SOL/XRP/ADA/DOGE), same period,
+    # 50% out at 1.0R vs baseline:
+    #   keep original stop -> max DD -7.4pts (6/7 improved), PF +0.01 (a wash),
+    #                         per-trade R dispersion -30% (7/7)
+    #   move stop to BE    -> PF -0.06 (5/7 WORSE); on BTC it beat baseline
+    #                         in-sample (+42% vs +8%) then lost out-of-sample
+    #                         (+78% vs +253%). Regime-dependent. Do not enable.
+    # So this is a variance/drawdown reduction, NOT an edge improvement. Left
+    # OFF by default: enabling it is a risk-preference decision, not a free win.
+    partial_exit_r: float = 0.0             # take partial at +N R (0 = off)
+    partial_exit_frac: float = 0.5          # fraction of the position to close
+    breakeven_after_partial: bool = False   # measured harmful out-of-sample
 
     # --- Instrumentation ---------------------------------------------------
     # Log excursions so the NEXT optimisation round is data-driven rather than

@@ -77,6 +77,20 @@ class Trade:
     htf_bias: str = ""
     rl_confidence: float = 0.0
     rl_features: Optional[np.ndarray] = None
+    # V9.1 excursion instrumentation, in R units, measured over the holding
+    # period. run_live.track_excursion() records the same quantities live; these
+    # make partial-exit / breakeven / trailing rules testable on backtest data
+    # instead of waiting weeks for live samples.
+    mfe_r: float = 0.0          # max favourable excursion
+    mae_r: float = 0.0          # max adverse excursion (positive magnitude)
+    bars_to_mfe: int = 0        # bars held when MFE was set
+    # V9.1 partial-exit accounting. orig_stop_loss pins the R unit so moving the
+    # stop to breakeven cannot rescale the R measurements.
+    orig_stop_loss: float = 0.0
+    partial_frac: float = 0.0        # fraction closed at the partial level
+    partial_exit_price: float = 0.0
+    moved_to_be: bool = False
+    realized_r: float = 0.0          # total R achieved, partial + remainder
 
 
 @dataclass
@@ -292,6 +306,7 @@ def compute_htf_bias(htf_close, htf_high, htf_low, htf_open, config):
         htf_high, htf_low,
         swing_length=config.htf_swing_length,
         internal_length=config.htf_internal_length,
+        causal=config.causal_pivots,
     )
     structure = compute_structure_features(
         htf_close, htf_high, htf_low, htf_open,
@@ -389,9 +404,24 @@ class TurtleSoupEngine:
     4. Enter on breaker retest with 1:3 RR
     """
 
-    def __init__(self, config: StrategyConfig = None, rl_scorer=None):
+    def __init__(self, config: StrategyConfig = None, rl_scorer=None,
+                 train_on_replay: bool = False):
+        """
+        train_on_replay
+            When False (the default) the engine SCORES setups but never calls
+            rl_scorer.record_trade(). run() re-executes the whole bar history on
+            every invocation, so a live bot that scans every 15 minutes would
+            otherwise re-learn the same historical outcomes on each scan — this
+            produced ~464k recorded "trades" from ~238 real ones and left the
+            scorer with near-zero correlation to live results.
+
+            Offline training runs (run_backtest.py) pass True deliberately.
+            Live trading records exactly one outcome per real closed position,
+            in run_live.check_sl_tp().
+        """
         self.config = config or StrategyConfig()
         self.rl_scorer = rl_scorer
+        self.train_on_replay = train_on_replay
 
     def run(
         self,
@@ -419,6 +449,7 @@ class TurtleSoupEngine:
             ltf_high, ltf_low,
             swing_length=cfg.swing_length,
             internal_length=cfg.internal_length,
+            causal=cfg.causal_pivots,
         )
         structure = compute_structure_features(
             ltf_close, ltf_high, ltf_low, ltf_open,
@@ -473,6 +504,24 @@ class TurtleSoupEngine:
             still_active = []
             for trade in active_trades:
                 trade.bars_held += 1
+
+                # Excursion tracking, before the exit check so the exit bar's
+                # own range counts. For a stopped-out trade mfe_r is how far in
+                # profit it travelled first — the datum a breakeven or partial
+                # rule is decided on.
+                r_unit = abs(trade.entry_price - trade.orig_stop_loss)
+                if cfg.track_excursions and r_unit > 0:
+                    if trade.direction == Direction.LONG:
+                        fav = (ltf_high[i] - trade.entry_price) / r_unit
+                        adv = (trade.entry_price - ltf_low[i]) / r_unit
+                    else:
+                        fav = (trade.entry_price - ltf_low[i]) / r_unit
+                        adv = (ltf_high[i] - trade.entry_price) / r_unit
+                    if fav > trade.mfe_r:
+                        trade.mfe_r = fav
+                        trade.bars_to_mfe = trade.bars_held
+                    trade.mae_r = max(trade.mae_r, adv)
+
                 sl_hit = tp_hit = False
                 if trade.direction == Direction.LONG:
                     sl_hit = ltf_low[i] <= trade.stop_loss
@@ -481,6 +530,30 @@ class TurtleSoupEngine:
                     sl_hit = ltf_high[i] >= trade.stop_loss
                     tp_hit = not sl_hit and ltf_low[i] <= trade.take_profit
 
+                # ----- partial exit -----
+                # Evaluated only when the stop was NOT hit this bar, so a bar
+                # spanning both the stop and the partial level resolves against
+                # us. The target sits beyond the partial level, so when TP also
+                # hits this bar price passed through the partial first and both
+                # fills are credited.
+                # ASSUMPTION: a breakeven stop takes effect from the NEXT bar.
+                # Within the trigger bar we do not also test the moved stop —
+                # mildly optimistic, and the alternative (stopping at BE on the
+                # same bar that reached +R) is mildly pessimistic.
+                if (cfg.partial_exit_r > 0 and not sl_hit and r_unit > 0
+                        and trade.partial_frac == 0.0):
+                    lvl = (trade.entry_price + cfg.partial_exit_r * r_unit
+                           if trade.direction == Direction.LONG
+                           else trade.entry_price - cfg.partial_exit_r * r_unit)
+                    reached = (ltf_high[i] >= lvl if trade.direction == Direction.LONG
+                               else ltf_low[i] <= lvl)
+                    if reached:
+                        trade.partial_frac = cfg.partial_exit_frac
+                        trade.partial_exit_price = lvl
+                        if cfg.breakeven_after_partial and not tp_hit:
+                            trade.stop_loss = trade.entry_price
+                            trade.moved_to_be = True
+
                 if sl_hit or tp_hit:
                     exit_price = trade.stop_loss if sl_hit else trade.take_profit
                     slip = cfg.slippage
@@ -488,6 +561,23 @@ class TurtleSoupEngine:
                     trade.exit_bar = i
                     trade.exit_price = exit_price
                     trade.result = "TP" if tp_hit else "SL"
+
+                    # Total R achieved: the partial slice plus the remainder.
+                    # Derived from actual fill prices, so exit slippage and a
+                    # breakeven stop are both reflected. With partials disabled
+                    # this reduces to the single remainder leg.
+                    if r_unit > 0:
+                        if trade.direction == Direction.LONG:
+                            r_final = (exit_price - trade.entry_price) / r_unit
+                            p_r = ((trade.partial_exit_price - trade.entry_price)
+                                   / r_unit) if trade.partial_frac else 0.0
+                        else:
+                            r_final = (trade.entry_price - exit_price) / r_unit
+                            p_r = ((trade.entry_price - trade.partial_exit_price)
+                                   / r_unit) if trade.partial_frac else 0.0
+                        f = trade.partial_frac
+                        trade.realized_r = f * p_r + (1.0 - f) * r_final
+
                     if trade.direction == Direction.LONG:
                         raw_pnl = (exit_price - trade.entry_price) * trade.position_size
                     else:
@@ -497,8 +587,13 @@ class TurtleSoupEngine:
                     trade.pnl_pct = raw_pnl / (cfg.initial_balance * cfg.risk_per_trade)
                     trades.append(trade)
 
-                    # RL learning
-                    if self.rl_scorer and trade.rl_features is not None:
+                    # RL learning — offline training only. run() replays the full
+                    # bar history on every call, so recording here during a live
+                    # scan retrains on the same outcomes repeatedly. Gated behind
+                    # train_on_replay (default False); live records real closes in
+                    # run_live.check_sl_tp() instead.
+                    if (self.train_on_replay and self.rl_scorer
+                            and trade.rl_features is not None):
                         reward = trade.risk_reward if tp_hit else -1.0
                         self.rl_scorer.record_trade(trade.rl_features, reward)
                 else:
@@ -822,6 +917,7 @@ class TurtleSoupEngine:
             entry_bar=bar_index,
             entry_price=entry_price,
             stop_loss=sl_price,
+            orig_stop_loss=sl_price,      # pins the R unit against a BE stop move
             take_profit=tp_price,
             strategy_type=strategy_type,
             position_size=position_size,

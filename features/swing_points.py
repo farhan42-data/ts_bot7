@@ -123,6 +123,7 @@ def detect_pivots(
     high: np.ndarray,
     low: np.ndarray,
     size: int,
+    causal: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Detect swing pivot highs and lows.
@@ -132,10 +133,32 @@ def detect_pivots(
         startOfBearishLeg(leg) => ta.change(leg) == -1  → pivot HIGH at bar[size]
         startOfBullishLeg(leg) => ta.change(leg) == +1  → pivot LOW at bar[size]
 
+    Causality
+    ---------
+    A leg change is only observable at bar `i`, and it reveals that a pivot
+    occurred `size` bars earlier at index `i - size`. Those are two different
+    bars, and which one the pivot is *published* at decides whether every
+    downstream consumer sees the future.
+
+    causal=True (default)
+        Publish at bar `i` — the earliest bar at which the pivot is knowable —
+        carrying the price from `i - size`. Consumers that scan the array while
+        iterating forward (detect_structure, build_liquidity_levels,
+        compute_trailing_extremes) then see each level exactly when a live bot
+        would.
+
+    causal=False
+        Legacy behaviour: publish at `i - size`, the pivot's own bar. This is a
+        mis-port of the PineScript, which updates its pivot state at the
+        detection bar rather than the pivot bar. It back-dates every level by
+        `size` bars, so structure, liquidity and MSS all read levels up to
+        `size` bars before they exist. Retained only for A/B measurement of the
+        leak; do not use it to produce results.
+
     Returns
     -------
-    pivot_highs : np.ndarray  Price at pivot high locations (NaN elsewhere)
-    pivot_lows : np.ndarray   Price at pivot low locations (NaN elsewhere)
+    pivot_highs : np.ndarray  Pivot high price, NaN elsewhere
+    pivot_lows : np.ndarray   Pivot low price, NaN elsewhere
     legs : np.ndarray         Leg values at each bar
     """
     n = len(high)
@@ -148,19 +171,20 @@ def detect_pivots(
         leg_change = legs[i] - legs[i - 1]
 
         if leg_change != 0:
-            # The pivot occurred at bar[i - size] in PineScript terms,
-            # but since we detect it at bar i, the pivot's actual price
-            # is at index (i - size)
             pivot_bar = i - size
             if pivot_bar < 0:
                 continue
 
+            # Price always comes from the pivot's own bar; only the bar at which
+            # it becomes visible differs.
+            publish_at = i if causal else pivot_bar
+
             if leg_change == -1:
-                # Start of bearish leg → pivot HIGH detected
-                pivot_highs[pivot_bar] = high[pivot_bar]
+                # Start of bearish leg → pivot HIGH
+                pivot_highs[publish_at] = high[pivot_bar]
             elif leg_change == 1:
-                # Start of bullish leg → pivot LOW detected
-                pivot_lows[pivot_bar] = low[pivot_bar]
+                # Start of bullish leg → pivot LOW
+                pivot_lows[publish_at] = low[pivot_bar]
 
     return pivot_highs, pivot_lows, legs
 
@@ -170,6 +194,7 @@ def detect_all_pivots(
     low: np.ndarray,
     swing_length: int = 50,
     internal_length: int = 5,
+    causal: bool = True,
 ) -> dict:
     """
     Detect both swing and internal pivot points.
@@ -184,8 +209,8 @@ def detect_all_pivots(
         'swing_highs', 'swing_lows', 'swing_legs',
         'internal_highs', 'internal_lows', 'internal_legs'
     """
-    sh, sl, s_legs = detect_pivots(high, low, swing_length)
-    ih, il, i_legs = detect_pivots(high, low, internal_length)
+    sh, sl, s_legs = detect_pivots(high, low, swing_length, causal=causal)
+    ih, il, i_legs = detect_pivots(high, low, internal_length, causal=causal)
 
     return {
         "swing_highs": sh,

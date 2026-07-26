@@ -195,13 +195,41 @@ def fetch_candles(symbol, interval="15m", limit=1500):
 # ============================================================
 # State management
 # ============================================================
-STATE_FILE = "logs/ts_live_state.json"
-RL_MODEL_FILE = "models/rl_scorer.json"
+# Railway's container filesystem is ephemeral: every deploy wipes anything not
+# on a mounted volume, and logs/ + models/ are gitignored. Set DATA_DIR to the
+# volume mount point (e.g. DATA_DIR=/data) so balance, trade history and RL
+# weights survive a redeploy. Default "." reproduces the pre-V9.1 layout, so
+# existing local state files keep working untouched.
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+STATE_DIR = os.path.join(DATA_DIR, "logs")
+MODEL_DIR = os.path.join(DATA_DIR, "models")
+STATE_FILE = os.path.join(STATE_DIR, "ts_live_state.json")
+RL_MODEL_FILE = os.path.join(MODEL_DIR, "rl_scorer.json")
+
+# Pre-DATA_DIR locations, used once to migrate an existing deployment.
+LEGACY_STATE_FILE = "logs/ts_live_state.json"
+LEGACY_RL_MODEL_FILE = "models/rl_scorer.json"
+
+
+def ensure_dirs():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+
+def _resolve_existing(primary, legacy):
+    """Prefer the DATA_DIR path; fall back to the legacy path if only that exists."""
+    if os.path.exists(primary):
+        return primary
+    if os.path.exists(legacy) and os.path.abspath(legacy) != os.path.abspath(primary):
+        logger.info(f"  migrating state from legacy path {legacy} -> {primary}")
+        return legacy
+    return None
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
+    src = _resolve_existing(STATE_FILE, LEGACY_STATE_FILE)
+    if src:
+        with open(src, "r") as f:
             state = json.load(f)
         state.setdefault("seen_signals", {})
         state.setdefault("rl_trades_logged", 0)
@@ -215,6 +243,11 @@ def load_state():
         state.setdefault("fills", 0)
         state.setdefault("expired_orders", 0)
         state.setdefault("total_fees", 0.0)
+        # peak_balance must never sit below the live balance, or the drawdown
+        # throttles measure from a depressed reference and fire late. Old state
+        # files written before this guard can carry peak_balance == 0.
+        state["peak_balance"] = max(state.get("peak_balance", 0) or 0,
+                                    state.get("balance", 0) or 0)
         return state
     return {
         "balance": 0, "initial_balance": 0,
@@ -230,9 +263,11 @@ def load_state():
 
 
 def save_state(state):
-    os.makedirs("logs", exist_ok=True)
-    with open(STATE_FILE, "w") as f:
+    ensure_dirs()
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
+    os.replace(tmp, STATE_FILE)      # atomic: a mid-write restart cannot truncate state
 
 
 # ============================================================
@@ -677,8 +712,8 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=8):
         logger.error(f"Unknown TF: htf={htf}, ltf={ltf}")
         return
 
-    os.makedirs("logs", exist_ok=True)
-    os.makedirs("models", exist_ok=True)
+    ensure_dirs()
+    logger.info(f"  DATA_DIR={os.path.abspath(DATA_DIR)} (state: {STATE_FILE})")
 
     if symbols is None:
         symbols = DEFAULT_SYMBOLS
@@ -688,12 +723,16 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=8):
     CONFIG_REF[0] = config          # V9: fee model handle for check_sl_tp
 
     rl_scorer = RLConfidenceScorer(feature_dim=24, hidden_dim=64, model_path=RL_MODEL_FILE)
-    rl_scorer.load(RL_MODEL_FILE)
+    rl_scorer.load(_resolve_existing(RL_MODEL_FILE, LEGACY_RL_MODEL_FILE) or RL_MODEL_FILE)
 
     state = load_state()
     if state["initial_balance"] == 0:
         state["initial_balance"] = balance
         state["balance"] = balance
+        # Seed the drawdown reference. Without this peak_balance stays 0 and the
+        # first losing trade latches it to the post-loss balance, so the -12%/-18%
+        # throttles measure drawdown from a depressed peak and fire late.
+        state["peak_balance"] = balance
         save_state(state)
 
     logger.info("=" * 60)

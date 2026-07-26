@@ -661,10 +661,10 @@ class TurtleSoupEngine:
                         # Check if price retraces into the breaker zone
                         if ltf_low[i] <= breaker.top and ltf_close[i] >= breaker.bottom:
                             entry_price = breaker.top * (1 + cfg.slippage)
-                            # SL below the sweep extreme
-                            sl_price = setup.sweep_extreme * (1 - 0.001)
+                            # V8: ATR-buffered SL (was fixed 0.1% -> micro-SLs, inf sizing)
+                            sl_price = setup.sweep_extreme - cfg.sl_atr_buffer * atr[i]
                             sl_distance = entry_price - sl_price
-                            if sl_distance <= 0:
+                            if sl_distance <= 0 or sl_distance < entry_price * cfg.min_sl_distance_pct:
                                 metrics.entry_sl_invalid += 1
                                 continue
 
@@ -697,9 +697,10 @@ class TurtleSoupEngine:
                     elif setup.direction == Direction.SHORT:
                         if ltf_high[i] >= breaker.bottom and ltf_close[i] <= breaker.top:
                             entry_price = breaker.bottom * (1 - cfg.slippage)
-                            sl_price = setup.sweep_extreme * (1 + 0.001)
+                            # V8: ATR-buffered SL (was fixed 0.1%)
+                            sl_price = setup.sweep_extreme + cfg.sl_atr_buffer * atr[i]
                             sl_distance = sl_price - entry_price
-                            if sl_distance <= 0:
+                            if sl_distance <= 0 or sl_distance < entry_price * cfg.min_sl_distance_pct:
                                 metrics.entry_sl_invalid += 1
                                 continue
 

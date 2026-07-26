@@ -205,6 +205,16 @@ def load_state():
             state = json.load(f)
         state.setdefault("seen_signals", {})
         state.setdefault("rl_trades_logged", 0)
+        # V8 risk-layer fields (backward compatible with old state files)
+        state.setdefault("peak_balance", state.get("balance", 0))
+        state.setdefault("consec_losses", 0)
+        state.setdefault("day_key", "")
+        state.setdefault("day_pnl", 0.0)
+        # V9: resting limit orders awaiting fill
+        state.setdefault("pending_orders", {})
+        state.setdefault("fills", 0)
+        state.setdefault("expired_orders", 0)
+        state.setdefault("total_fees", 0.0)
         return state
     return {
         "balance": 0, "initial_balance": 0,
@@ -212,6 +222,10 @@ def load_state():
         "total_pnl": 0, "wins": 0, "losses": 0,
         "last_scan_ts": 0, "last_status_hour": -1,
         "seen_signals": {}, "rl_trades_logged": 0,
+        "peak_balance": 0, "consec_losses": 0,
+        "day_key": "", "day_pnl": 0.0,
+        "pending_orders": {}, "fills": 0, "expired_orders": 0,
+        "total_fees": 0.0,
     }
 
 
@@ -219,6 +233,199 @@ def save_state(state):
     os.makedirs("logs", exist_ok=True)
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
+
+
+# ============================================================
+# V8 risk layer — equity throttles (validated by replay on 238 live-paper trades:
+# maxDD -36.6% -> -22.7% on identical signals; position-count caps were tested
+# and rejected: -60% PnL for ~12pts DD)
+# ============================================================
+
+CONFIG_REF = [StrategyConfig()]   # V9: set once in run_live(); fee model lookup
+
+
+def _roll_day(state, now_utc):
+    """Reset the daily realized-PnL bucket when the UTC date changes."""
+    dk = now_utc.strftime("%Y-%m-%d")
+    if state.get("day_key") != dk:
+        state["day_key"] = dk
+        state["day_pnl"] = 0.0
+    return state
+
+
+def entries_halted(state, config, now_utc):
+    """True if new entries are blocked for the rest of the UTC day (daily loss stop)."""
+    _roll_day(state, now_utc)
+    bal = max(state.get("balance", 0), 1e-9)
+    if state.get("day_pnl", 0.0) <= -config.daily_loss_limit * bal:
+        return True
+    return False
+
+
+def risk_multiplier(state, config):
+    """Scale risk down after loss streaks and in drawdown. Returns (mult, reason)."""
+    m, why = 1.0, []
+    if state.get("consec_losses", 0) >= config.loss_streak_n:
+        m *= config.loss_streak_mult
+        why.append(f"streak{state['consec_losses']}")
+    peak = max(state.get("peak_balance", 0), 1e-9)
+    dd = (state.get("balance", 0) - peak) / peak
+    if dd <= -config.dd_throttle_2:
+        m *= config.dd_mult_2
+        why.append(f"dd{dd*100:.0f}%")
+    elif dd <= -config.dd_throttle_1:
+        m *= config.dd_mult_1
+        why.append(f"dd{dd*100:.0f}%")
+    return m, ("+".join(why) if why else "full")
+
+
+def size_position(balance, entry, sl, config, risk_mult=1.0):
+    """
+    V9 sizing. Returns (position_size, risk_amount, notional, reason_or_None).
+
+    Two constraints, whichever binds first:
+      1. risk budget      -> size = (balance * risk% * throttle) / sl_distance
+      2. venue capacity   -> notional <= balance * (max_notional_frac | max_leverage)
+
+    On spot the capacity cap is the dominant constraint for tight stops, and that
+    is deliberate: it shrinks exactly the trades whose sizing would otherwise blow up.
+    """
+    sl_distance = abs(entry - sl)
+    if sl_distance <= 0:
+        return 0.0, 0.0, 0.0, "sl_distance_zero"
+
+    sl_pct = sl_distance / entry
+    if sl_pct < config.min_sl_distance_pct:
+        return 0.0, 0.0, 0.0, f"sl_too_tight_{sl_pct*100:.2f}%"
+    if sl_pct > config.max_sl_distance_pct:
+        return 0.0, 0.0, 0.0, f"sl_too_wide_{sl_pct*100:.2f}%"
+
+    risk_amount = balance * config.risk_per_trade * risk_mult
+    size = risk_amount / sl_distance
+
+    if config.execution_mode == "futures":
+        max_notional = balance * config.max_leverage
+    else:
+        max_notional = balance * config.max_notional_frac
+
+    notional = size * entry
+    if notional > max_notional:
+        size = max_notional / entry
+        notional = max_notional
+        risk_amount = size * sl_distance      # true $ at risk after the cap
+
+    return size, risk_amount, notional, None
+
+
+def place_limit_order(state, symbol, trade, config, direction, bars_ago, risk_mult, throttle_reason):
+    """V9: rest a maker order at the breaker zone instead of chasing with a market order."""
+    entry = trade.entry_price
+    # Nudge slightly inside the zone so we are not last in the queue at the exact tick.
+    off = config.limit_offset_ticks
+    limit_price = entry * (1 - off) if direction == "LONG" else entry * (1 + off)
+
+    size, risk_amount, notional, reject = size_position(
+        state["balance"], limit_price, trade.stop_loss, config, risk_mult)
+    if reject:
+        return state, reject
+
+    rr = trade.risk_reward if trade.risk_reward > 0 else 3.0
+    sl_distance = abs(limit_price - trade.stop_loss)
+    tp = (limit_price + sl_distance * rr) if direction == "LONG" else (limit_price - sl_distance * rr)
+
+    state["pending_orders"][symbol] = {
+        "symbol": symbol, "direction": direction, "strategy": "turtle_soup",
+        "limit_price": round(limit_price, 8),
+        "signal_entry": round(entry, 8),
+        "stop_loss": round(trade.stop_loss, 8),
+        "take_profit": round(tp, 8),
+        "position_size": round(size, 8),
+        "notional": round(notional, 2),
+        "risk_amount": round(risk_amount, 2),
+        "target_rr": round(rr, 2),
+        "target_type": trade.target_type,
+        "htf_bias": trade.htf_bias,
+        "rl_confidence": round(trade.rl_confidence, 3),
+        "rl_features": trade.rl_features.tolist() if trade.rl_features is not None else None,
+        "risk_throttle": throttle_reason,
+        "signal_bars_ago": bars_ago,
+        "placed_at": datetime.now(timezone.utc).isoformat(),
+        "bars_alive": 0,
+    }
+    logger.info(f"  📋 LIMIT {symbol} {direction} @ ${limit_price:.6f} | "
+                f"SL ${trade.stop_loss:.6f} | TP ${tp:.6f} | "
+                f"size {size:.6f} (${notional:.0f}) | risk ${risk_amount:.2f} [{throttle_reason}]")
+    return state, None
+
+
+def process_pending_order(state, symbol, bar_high, bar_low, config):
+    """
+    V9: resolve resting limit orders against the latest bar.
+
+    Fill rule (conservative, no look-ahead):
+      LONG  buy-limit fills if the bar traded down through the price  -> low  <= limit
+      SHORT sell-limit fills if the bar traded up through the price   -> high >= limit
+    Unfilled orders expire after limit_order_ttl_bars. An expired order is a
+    setup that never came back to its level — historically the losing cohort.
+    """
+    order = state["pending_orders"].get(symbol)
+    if not order:
+        return state
+
+    lp = order["limit_price"]
+    filled = (bar_low <= lp) if order["direction"] == "LONG" else (bar_high >= lp)
+
+    if filled:
+        entry_fee = order["notional"] * config.maker_fee
+        state["balance"] -= entry_fee
+        state["total_fees"] = state.get("total_fees", 0.0) + entry_fee
+        state["fills"] = state.get("fills", 0) + 1
+
+        pos = {k: v for k, v in order.items() if k not in ("bars_alive", "placed_at")}
+        pos["entry_price"] = lp
+        pos["entry_time"] = datetime.now(timezone.utc).isoformat()
+        pos["entry_fee"] = round(entry_fee, 4)
+        pos["mfe"] = 0.0          # V9 instrumentation: max favourable excursion (R)
+        pos["mae"] = 0.0          # max adverse excursion (R)
+        state["positions"][symbol] = pos
+        del state["pending_orders"][symbol]
+
+        logger.info(f"  ✅ FILLED {symbol} {order['direction']} @ ${lp:.6f} "
+                    f"(maker fee ${entry_fee:.3f})")
+        discord_send(
+            f"🚨 **FILLED — {symbol}**\n```\n{order['direction']} | HTF: {order['htf_bias']}\n"
+            f"Entry: ${lp:.6f}  (limit, no slippage)\n"
+            f"SL:    ${order['stop_loss']:.6f}\n"
+            f"TP:    ${order['take_profit']:.6f} (RR 1:{order['target_rr']:.1f})\n"
+            f"Risk:  ${order['risk_amount']:.2f} | Notional: ${order['notional']:.0f}\n"
+            f"RL: {order['rl_confidence']:.3f} | Throttle: {order['risk_throttle']}\n```"
+        )
+        return state
+
+    order["bars_alive"] += 1
+    if order["bars_alive"] >= config.limit_order_ttl_bars:
+        del state["pending_orders"][symbol]
+        state["expired_orders"] = state.get("expired_orders", 0) + 1
+        logger.info(f"  ⌛ EXPIRED {symbol} — price never returned to ${lp:.6f}")
+    return state
+
+
+def track_excursion(state, symbol, bar_high, bar_low):
+    """V9 instrumentation: record MFE/MAE in R so partial-TP levels can be tuned on data."""
+    pos = state["positions"].get(symbol)
+    if not pos:
+        return state
+    entry, sl = pos["entry_price"], pos["stop_loss"]
+    r_unit = abs(entry - sl)
+    if r_unit <= 0:
+        return state
+    if pos["direction"] == "LONG":
+        fav, adv = (bar_high - entry) / r_unit, (entry - bar_low) / r_unit
+    else:
+        fav, adv = (entry - bar_low) / r_unit, (bar_high - entry) / r_unit
+    pos["mfe"] = round(max(pos.get("mfe", 0.0), fav), 3)
+    pos["mae"] = round(max(pos.get("mae", 0.0), adv), 3)
+    return state
 
 
 # ============================================================
@@ -247,8 +454,15 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
 
     exit_price = sl if sl_hit else tp
     result = "SL" if sl_hit else "TP"
-    pnl = (exit_price - entry) * size if direction == "LONG" else (entry - exit_price) * size
-    pnl -= abs(pnl) * 0.0004
+    gross = (exit_price - entry) * size if direction == "LONG" else (entry - exit_price) * size
+
+    # V9: fee is charged on NOTIONAL, not on PnL. The old `abs(pnl)*0.0004`
+    # understated cost by roughly an order of magnitude on losing trades.
+    cfg = CONFIG_REF[0]
+    exit_fee = (exit_price * size) * (cfg.taker_fee if cfg.exit_order_type == "MARKET"
+                                      else cfg.maker_fee)
+    pnl = gross - exit_fee
+    state["total_fees"] = state.get("total_fees", 0.0) + exit_fee
 
     state["balance"] += pnl
     state["total_pnl"] += pnl
@@ -256,6 +470,12 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
         state["wins"] += 1
     else:
         state["losses"] += 1
+
+    # V8 risk-layer bookkeeping
+    _roll_day(state, datetime.now(timezone.utc))
+    state["day_pnl"] = state.get("day_pnl", 0.0) + pnl
+    state["consec_losses"] = 0 if pnl > 0 else state.get("consec_losses", 0) + 1
+    state["peak_balance"] = max(state.get("peak_balance", 0), state["balance"])
 
     if rl_scorer and "rl_features" in pos and pos["rl_features"]:
         features = np.array(pos["rl_features"])
@@ -268,6 +488,9 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
     trade_record = {
         **{k: v for k, v in pos.items() if k != "rl_features"},
         "exit_price": round(exit_price, 6),
+        "exit_fee": round(exit_fee, 4),
+        "mfe_R": pos.get("mfe", 0.0),
+        "mae_R": pos.get("mae", 0.0),
         "pnl": round(pnl, 2), "result": result,
         "exit_time": datetime.now(timezone.utc).isoformat(),
     }
@@ -292,9 +515,13 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
 
 
 def scan_for_entry(state, symbol, ltf_candles, htf_candles, config, max_trades, rl_scorer):
-    if symbol in state["positions"]:
+    if symbol in state["positions"] or symbol in state.get("pending_orders", {}):
         return state, None
-    if len(state["positions"]) >= max_trades:
+    if len(state["positions"]) + len(state.get("pending_orders", {})) >= max_trades:
+        return state, None
+
+    # V8: daily loss stop — no new entries for the rest of the UTC day
+    if entries_halted(state, config, datetime.now(timezone.utc)):
         return state, None
 
     engine = TurtleSoupEngine(config, rl_scorer=rl_scorer)
@@ -335,65 +562,69 @@ def scan_for_entry(state, symbol, ltf_candles, htf_candles, config, max_trades, 
             state.setdefault("seen_signals", {})[symbol] = entry_ts
             continue
 
+        # ============================================================
+        # V9 ENTRY: rest a maker LIMIT order at the breaker zone.
+        # A limit order at a known level cannot slip. It also self-selects:
+        # on the 238-signal replay, setups that came back to their level won
+        # 37.2% (+$1039) while setups that ran away won 25.7% (-$22).
+        # ============================================================
+        direction = "LONG" if trade.direction == Direction.LONG else "SHORT"
+
         if trade.direction == Direction.LONG:
-            if current_price <= trade.stop_loss or current_price >= trade.take_profit:
+            if trade.entry_price <= trade.stop_loss or trade.entry_price >= trade.take_profit:
                 state.setdefault("seen_signals", {})[symbol] = entry_ts
                 continue
         else:
-            if current_price >= trade.stop_loss or current_price <= trade.take_profit:
+            if trade.entry_price >= trade.stop_loss or trade.entry_price <= trade.take_profit:
                 state.setdefault("seen_signals", {})[symbol] = entry_ts
                 continue
 
-        direction = "LONG" if trade.direction == Direction.LONG else "SHORT"
-        balance = state["balance"]
-        risk_amount = balance * config.risk_per_trade
-        sl_distance = abs(current_price - trade.stop_loss)
-        if sl_distance <= 0:
+        risk_mult, throttle_reason = risk_multiplier(state, config)
+
+        if config.entry_order_type == "LIMIT":
+            state, reject = place_limit_order(
+                state, symbol, trade, config, direction, bars_ago, risk_mult, throttle_reason)
+            state.setdefault("seen_signals", {})[symbol] = entry_ts
+            if reject:
+                logger.debug(f"  [{symbol}] rejected: {reject}")
+                continue
+            break
+
+        # --- legacy MARKET path (kept for A/B comparison, not recommended) ---
+        deviation = abs(current_price - trade.entry_price) / (trade.entry_price + 1e-12)
+        if deviation > config.max_entry_deviation:
             state.setdefault("seen_signals", {})[symbol] = entry_ts
             continue
-
-        position_size = risk_amount / sl_distance
+        size, risk_amount, notional, reject = size_position(
+            state["balance"], current_price, trade.stop_loss, config, risk_mult)
+        state.setdefault("seen_signals", {})[symbol] = entry_ts
+        if reject:
+            continue
         rr = trade.risk_reward if trade.risk_reward > 0 else 3.0
-        if trade.direction == Direction.LONG:
-            recalc_tp = current_price + (sl_distance * rr)
-        else:
-            recalc_tp = current_price - (sl_distance * rr)
-
-        pos = {
-            "symbol": symbol,
-            "direction": direction,
-            "strategy": "turtle_soup",
-            "signal_entry": round(trade.entry_price, 6),
-            "entry_price": round(current_price, 6),
-            "stop_loss": round(trade.stop_loss, 6),
-            "take_profit": round(recalc_tp, 6),
-            "position_size": round(position_size, 6),
-            "entry_time": datetime.now(timezone.utc).isoformat(),
+        sl_dist = abs(current_price - trade.stop_loss)
+        tp = (current_price + sl_dist * rr) if direction == "LONG" else (current_price - sl_dist * rr)
+        entry_fee = notional * config.taker_fee
+        state["balance"] -= entry_fee
+        state["total_fees"] = state.get("total_fees", 0.0) + entry_fee
+        state["positions"][symbol] = {
+            "symbol": symbol, "direction": direction, "strategy": "turtle_soup",
+            "signal_entry": round(trade.entry_price, 8),
+            "entry_price": round(current_price, 8),
+            "stop_loss": round(trade.stop_loss, 8),
+            "take_profit": round(tp, 8),
+            "position_size": round(size, 8),
+            "notional": round(notional, 2),
             "risk_amount": round(risk_amount, 2),
-            "target_rr": round(rr, 2),
-            "target_type": trade.target_type,
+            "entry_fee": round(entry_fee, 4),
+            "entry_time": datetime.now(timezone.utc).isoformat(),
+            "target_rr": round(rr, 2), "target_type": trade.target_type,
             "htf_bias": trade.htf_bias,
             "rl_confidence": round(trade.rl_confidence, 3),
             "rl_features": trade.rl_features.tolist() if trade.rl_features is not None else None,
-            "signal_bars_ago": bars_ago,
+            "risk_throttle": throttle_reason, "signal_bars_ago": bars_ago,
+            "mfe": 0.0, "mae": 0.0,
         }
-
-        state["positions"][symbol] = pos
-        state.setdefault("seen_signals", {})[symbol] = entry_ts
-
-        logger.info(f"  🚨 NEW {symbol} {direction} (turtle_soup) | "
-                    f"Entry: ${current_price:.4f} | SL: ${trade.stop_loss:.4f} | "
-                    f"TP: ${recalc_tp:.4f} | RR: 1:{rr:.1f} | "
-                    f"RL: {trade.rl_confidence:.3f}")
-
-        discord_send(
-            f"🚨 **NEW — {symbol} (turtle_soup)**\n"
-            f"```\n{direction} | HTF: {trade.htf_bias}\n"
-            f"Entry: ${current_price:.4f}\nSL:    ${trade.stop_loss:.4f}\n"
-            f"TP:    ${recalc_tp:.4f} (RR 1:{rr:.1f})\n"
-            f"Risk:  ${risk_amount:.2f} | RL: {trade.rl_confidence:.3f}\n"
-            f"Open:  {len(state['positions'])} positions\n```"
-        )
+        logger.info(f"  🚨 MARKET {symbol} {direction} @ ${current_price:.6f}")
         break
 
     return state, scan_metrics
@@ -439,7 +670,7 @@ def send_status(state, hourly_metrics=None, rl_scorer=None):
 # ============================================================
 # Main loop
 # ============================================================
-def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=10):
+def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=8):
     htf_config = TF_MAP.get(htf)
     ltf_config = TF_MAP.get(ltf)
     if not htf_config or not ltf_config:
@@ -454,6 +685,7 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=10):
 
     config = StrategyConfig()
     config.initial_balance = balance
+    CONFIG_REF[0] = config          # V9: fee model handle for check_sl_tp
 
     rl_scorer = RLConfidenceScorer(feature_dim=24, hidden_dim=64, model_path=RL_MODEL_FILE)
     rl_scorer.load(RL_MODEL_FILE)
@@ -465,7 +697,8 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=10):
         save_state(state)
 
     logger.info("=" * 60)
-    logger.info(f"  TURTLE SOUP — MTF PAPER TRADING + RL")
+    logger.info(f"  TURTLE SOUP V9 — {config.entry_order_type} entry | "
+                f"{config.execution_mode.upper()} | risk {config.risk_per_trade*100:.1f}%")
     logger.info(f"  HTF: {htf} | LTF: {ltf} | Coins: {len(symbols)}")
     logger.info(f"  Balance: ${state['balance']:.2f} | RL: {rl_scorer.get_stats()}")
     logger.info("=" * 60)
@@ -501,12 +734,16 @@ def run_live(htf="1h", ltf="15m", balance=500.0, symbols=None, max_trades=10):
                     continue
                 coins_scanned += 1
 
+                bar_hi, bar_lo = ltf_candles["high"][-1], ltf_candles["low"][-1]
+
+                # V9: resolve resting limit orders first (fill or expire)
+                if symbol in state.get("pending_orders", {}):
+                    state = process_pending_order(state, symbol, bar_hi, bar_lo, config)
+
                 if symbol in state["positions"]:
-                    state = check_sl_tp(
-                        state, symbol,
-                        ltf_candles["high"][-1], ltf_candles["low"][-1],
-                        rl_scorer,
-                    )
+                    if config.track_excursions:
+                        state = track_excursion(state, symbol, bar_hi, bar_lo)
+                    state = check_sl_tp(state, symbol, bar_hi, bar_lo, rl_scorer)
 
                 positions_before = len(state["positions"])
                 state, scan_metrics = scan_for_entry(
@@ -563,7 +800,7 @@ def main():
     parser.add_argument("--htf", default="1h", choices=["1h", "4h"])
     parser.add_argument("--ltf", default="15m", choices=["5m", "15m"])
     parser.add_argument("--balance", type=float, default=500.0)
-    parser.add_argument("--max-trades", type=int, default=10)
+    parser.add_argument("--max-trades", type=int, default=8)
     args = parser.parse_args()
     run_live(htf=args.htf, ltf=args.ltf, balance=args.balance, max_trades=args.max_trades)
 

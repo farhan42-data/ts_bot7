@@ -335,6 +335,28 @@ Selecting the best family across C costs the count of families tested.
 | 47–52 | 2026-07-27 | B | selection | nearest-pool targets: min_rr {0.5,1,1.5} × partial {on,off} | train best 0.5_True expR +0.1223 WR 45.5%; heldout DSR **0.58 FAIL** |
 | 53–60 | 2026-07-27 | C1 | selection | x-sectional momentum: lookback {30,90,180,360} × rebal {6,42} | null PASS 99.7th pct; train best 90_42 PF 1.42→1.37 OOS; DSR **0.59 FAIL** |
 
+## Side finding — the long/short asymmetry is regime beta, not short alpha
+
+Logged, not a workstream (cheap test on existing data, no trials spent). The
++0.0707R gross short-over-long gap decomposes by year:
+
+| year | L expR | S expR | S−L gap |
+|---|---|---|---|
+| 2021 (bull) | +0.152 | +0.124 | **−0.028** |
+| 2022 (−65% bear) | +0.014 | +0.273 | **+0.259** |
+| 2023 | +0.097 | +0.113 | +0.016 |
+| 2024 | +0.059 | +0.155 | +0.096 |
+| 2025 | +0.122 | +0.156 | +0.033 |
+| 2026 (n=75) | +0.168 | +0.713 | +0.545 |
+
+The short "edge" lives almost entirely in **2022** and the tiny 2026 tail. In
+bull/neutral years (2021, 2023, 2025) the gap is near zero or negative. This is
+directional beta — shorts paid in the year everything fell — not a structural
+short signal. Winner holding times are equal (73 vs 76 bars), so the "downmoves
+are faster" mechanism is not supported at this resolution. Funding (~4%) plus
+2022/2026 regime accounts for the gap; there is no residual structural short
+alpha to explain. Retires the open question.
+
 ## Workstream B — RESULT (FAILED, reported 2026-07-27)
 
 Nearest-pool targeting (`liq_target_mode='nearest'`) makes R structurally

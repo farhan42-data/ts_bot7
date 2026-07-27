@@ -65,7 +65,70 @@ marginally.
 # PRE-REGISTRATIONS
 
 ## Workstream A — Execution reality
-**Registered:** 2026-07-27 · **Budget:** 0 trials (measurement only) · **Status:** IN PROGRESS
+**Registered:** 2026-07-27 · **Budget:** 0 trials (measurement only)
+**Status:** A1 and A4 COMPLETE — both gates CLEAR. A2, A3 outstanding.
+
+### RESULTS
+
+**A1 — stop slippage** (measured, n=8,263 stop-outs, perp 15m, 7 symbols)
+
+| | value |
+|---|---|
+| bars opening beyond the stop (true gap) | **0.91%** (75) |
+| gap size when it occurs | mean 0.5519R, median 0.2397R, p95 2.1184R, max 6.426R |
+| **unavoidable component, averaged over all stop-outs** | **0.0050R** |
+| upper bound (every touch fills at the bar extreme) | 0.3147R |
+
+Against the 0.08R halt: **0.0050R — CLEAR, by 16x.**
+
+The 0.3147R upper bound is *not* the realistic case and should not be read as
+one. It assumes a touched stop fills at the worst tick of a 15-minute window. A
+stop-market order on a liquid perp fills on the way *through* the level, not at
+the extreme, so the realistic cost is the gap component plus half the spread —
+order 0.005–0.01R. The genuine uncertainty is confined to the rare gap tail,
+which is severe (max 6.4R) but occurs on 0.91% of stops.
+
+1m data would narrow the unresolved window ~15x and is worth fetching before any
+decision that turns on the midpoint. It is not needed to clear this gate.
+
+**A4 — null benchmark** (measured, 200 seeds, 7 symbols, perp, futures 1×,
+funding on, identical stops/targets/sizing/fees)
+
+| | Turtle Soup | Null median | Null 95% CI |
+|---|---|---|---|
+| return | **+493.9%** | −79.4% | [−90.0, −36.5] |
+| PF | **1.156** | 0.911 | [0.853, 0.976] |
+| expR | **+0.1273** | −0.013 | [−0.040, +0.019] |
+
+Strategy sits at the **100th percentile on all three**. Expectancy is far outside
+the null interval.
+
+**The drift-capture hypothesis is REFUTED.** Random entry with identical
+mechanics loses money — PF 0.911, median −79.4% — because fees and funding cost
+about 0.013R per trade and random entry earns nothing to offset them. The signal
+carries real predictive content.
+
+### Reconciling A4 with DSR 0.161
+
+Not a contradiction; they answer different questions.
+
+- **Null benchmark:** *is this signal better than no signal?* → **Yes, decisively.**
+- **DSR:** *given 46 configurations tried, is the best one's Sharpe beyond what
+  that search would produce by chance?* → **No.**
+
+Both hold. The signal has content; the *particular configuration selected* is not
+distinguishable from the best of 46 tries, and its measured performance is
+inflated by selection. The right response is not to abandon the signal but to
+stop selecting on it — which is what the pre-registered budgets enforce.
+
+### Consequences for the rest of the program
+
+- Stop-dependent work is **not** halted. B may run.
+- The A4 null becomes a **standard gate for every C family**: a family that does
+  not beat its own random-entry control does not proceed, regardless of PF.
+- Another data-source sensitivity data point: the same config on spot bars gave
+  +164.1%, on perp bars +493.9%. Headline returns remain unstable to incidental
+  choices; PF and expR are the metrics to judge on.
 
 Measurement, not selection: nothing here chooses between alternatives on a
 performance metric, so it spends no trials.

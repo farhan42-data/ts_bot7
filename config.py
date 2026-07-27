@@ -126,6 +126,26 @@ class StrategyConfig:
     taker_fee: float = 0.0004               # 0.04% — market orders / stop fills
     exit_order_type: str = "MARKET"         # SL/TP exit via stop-market (taker). Realistic.
 
+    # A3 (measured 2026-07-27). Two costs the model previously got wrong:
+    #
+    # 1. ENTRY FEE TIER. Both harnesses charged maker on entry while the entry
+    #    model in use is a MARKET order (backtest_limit_fills=False, because the
+    #    limit model measured worse). A market entry pays taker. The under-charge
+    #    was taker-maker = 0.02% of notional = +0.0101R at the 1.98% mean stop.
+    entry_is_taker: bool = True
+    #
+    # 2. BID-ASK SPREAD, previously not modelled at all. A market entry crosses
+    #    the spread and a stop-market exit crosses it again, so a round trip pays
+    #    two half-spreads. Measured from live Binance USD-M depth:
+    #      BTC 0.0001%  ETH 0.0003%  BNB 0.0009%  SOL 0.0065%
+    #      XRP 0.0045%  ADA 0.0302%  DOGE 0.0069%   (half-spread)
+    #    ADA's is essentially ONE TICK on a sub-dollar asset — a tick floor, not
+    #    illiquidity. Default below is a blended allowance well above the majors.
+    #    Bar-based estimators (Abdi-Ranaldo, Corwin-Schultz) were tried and
+    #    REJECTED: on 15m bars of a liquid perp they measure volatility, not
+    #    spread, and overstate BTC by ~1000x. See a3_costs.py.
+    spread_half_pct: float = 0.0002
+
     # --- Stop-distance band ------------------------------------------------
     # Below the floor: position size explodes (SHIB trades had 0.000% SL -> infinite size).
     # Above the ceiling: the "3R" target is unreachable inside the holding window.

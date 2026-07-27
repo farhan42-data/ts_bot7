@@ -227,7 +227,13 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
                          exit_ts=pos['exit_ts'], dir=pos['direction'],
                          result=pos['result'], realized_r=pos['realized_r'],
                          risk=pos['risk'], notional=pos['notional'],
-                         pnl=pnl, bal=balance, sl_pct=pos['sl_pct']))
+                         pnl=pnl, bal=balance, sl_pct=pos['sl_pct'],
+                         # Recorded so cost components can be attributed. Both
+                         # are expressed in R by dividing by risk: funding_r is
+                         # what funding cost (or earned, if negative) this trade.
+                         funding=fund, funding_r=fund / max(pos['risk'], 1e-12),
+                         fee_r=(fee - fund + pos.get('fee_entry', 0.0))
+                         / max(pos['risk'], 1e-12)))
 
     for c in cands:
         now = c['entry_ts']
@@ -282,9 +288,14 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
         else:
             room = min(free, balance * cfg.max_notional_frac)
 
-        # The entry fee is paid in cash too, so a position that consumes exactly
-        # the free balance leaves nothing to pay it with. Reserve it.
-        room = room / (1.0 + cfg.maker_fee)
+        # The entry cost is paid in cash too, so a position that consumes exactly
+        # the free balance leaves nothing to pay it with. Reserve it — at the rate
+        # actually charged (taker + half-spread for a market entry), not the maker
+        # rate, or the reservation is short and committed can exceed equity.
+        _entry_rate = (cfg.taker_fee if getattr(cfg, 'entry_is_taker', False)
+                       and not getattr(cfg, 'backtest_limit_fills', False)
+                       else cfg.maker_fee)
+        room = room / (1.0 + _entry_rate + getattr(cfg, 'spread_half_pct', 0.0))
 
         if room <= 0:
             rej_capital += 1
@@ -328,11 +339,17 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
                 rej_liquidation += 1
                 continue
 
-        fee_entry = notional * cfg.maker_fee if fees else 0.0
+        # A3: market entry pays TAKER, and crossing the spread costs a
+        # half-spread on each leg.
+        entry_rate = (cfg.taker_fee if getattr(cfg, 'entry_is_taker', False)
+                      and not getattr(cfg, 'backtest_limit_fills', False)
+                      else cfg.maker_fee)
+        half_sp = getattr(cfg, 'spread_half_pct', 0.0)
+        fee_entry = notional * (entry_rate + half_sp) if fees else 0.0
         exit_notional = ((c['partial_frac'] * size * c['partial_price'])
                          if c['partial_frac'] else 0.0) \
             + (1 - c['partial_frac']) * size * c['exit_price']
-        fee_exit = exit_notional * cfg.taker_fee if fees else 0.0
+        fee_exit = exit_notional * (cfg.taker_fee + half_sp) if fees else 0.0
 
         balance -= fee_entry
         fee_total += fee_entry

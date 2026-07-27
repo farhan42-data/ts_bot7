@@ -124,7 +124,14 @@ def execute(trades, ltf_ts, cfg, start=500.0, use_throttles=True, fees=True):
             f = getattr(t, 'partial_frac', 0.0) or 0.0
             exit_notional = ((f * size * t.partial_exit_price) if f else 0.0) \
                 + (1.0 - f) * size * t.exit_price
-            fee = (size * t.entry_price) * cfg.maker_fee + exit_notional * cfg.taker_fee
+            # A3: market entry pays TAKER; each leg crosses a half-spread.
+            entry_rate = (cfg.taker_fee
+                          if getattr(cfg, 'entry_is_taker', False)
+                          and not getattr(cfg, 'backtest_limit_fills', False)
+                          else cfg.maker_fee)
+            half_sp = getattr(cfg, 'spread_half_pct', 0.0)
+            fee = (size * t.entry_price) * (entry_rate + half_sp) \
+                + exit_notional * (cfg.taker_fee + half_sp)
         pnl = gross - fee
         fee_total += fee
 

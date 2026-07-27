@@ -66,7 +66,54 @@ marginally.
 
 ## Workstream A — Execution reality
 **Registered:** 2026-07-27 · **Budget:** 0 trials (measurement only)
-**Status:** A1 and A4 COMPLETE — both gates CLEAR. A2, A3 outstanding.
+**Status:** A1, A3, A4 COMPLETE — all gates CLEAR. A2 DEFERRED (registered, not skipped).
+
+### A2 — DEFERRED, not skipped
+
+Limit-fill realism is low priority while the entry model is a market order: the
+limit model measured PF 1.20 → 0.97 across 4 symbols and is not in use. A2 becomes
+live again only if an arm-on-breaker limit entry is implemented. Registered as
+outstanding so it is not mistaken for complete.
+
+### A3 — spread and market impact (measured 2026-07-27)
+
+| cost | per trade |
+|---|---|
+| entry fee tier (market entry pays taker, model charged maker) | **+0.0141R** |
+| round-trip spread (2 × 0.02% blended half-spread) | **+0.0282R** |
+| market impact at $500–2000 notional | **~0.0000R** |
+| **total previously unmodelled** | **+0.0423R** |
+
+Gross expR +0.1273R → **+0.0850R** survives on an unweighted per-trade basis
+(67%). Both costs are now modelled: `entry_is_taker` and `spread_half_pct`.
+
+**Impact is not a binding cost at this account size.** Walking the live book at
+$100/$500/$2000/$10000 gives identical cost to the half-spread on every symbol —
+the account is far too small to move these books. Spread is the binding term.
+
+**Two method errors of mine, both corrected:**
+
+1. *Bar-based spread estimators are unusable here and were discarded.*
+   Abdi-Ranaldo and Corwin-Schultz assume a bar's high and low are set by trades
+   at the ask and bid. On 15m bars of a liquid perp carrying thousands of trades
+   the range is almost all genuine volatility, so both measure volatility and
+   report it as spread — BTC ~0.10% against a live half-spread of 0.0001%, a
+   factor of ~1000. Live order-book depth is what the numbers rest on.
+2. *Cost in R must be `mean(cost/sl)`, not `cost/mean(sl)`.* Since E[1/sl] >
+   1/E[sl] (70.5× vs 50.3× notional/risk multiple), the first version understated
+   both costs by ~40%. The published total barely moved (+0.0431R → +0.0423R)
+   only because an ADA-heavy per-symbol spread estimate happened to offset the
+   division error.
+
+**Weighted vs unweighted, stated because they differ materially.** Unweighted
+per-trade, +0.0850R survives. Risk-weighted over the actual portfolio path,
+net R/risk is **+0.0262R** — tight-stop trades carry a much larger spread cost in
+R and are numerous. The risk-weighted figure is closer to what the account earns
+and is the one to plan against. The edge survives realistic costs but is thin.
+
+*Headline returns are not comparable across these runs:* changing fees changes the
+balance path, which changes which candidates get funded (n went 3448 → 3620 →
+4455). Judge on expR and PF, per the standing rule.
 
 ### RESULTS
 
@@ -191,9 +238,17 @@ Order changed from the brief: **funding carry runs first.** Shorts receive fundi
 so the existing "Turtle Soup edge" may be partly a funding harvest. Disentangling
 that is cheap — the data is fetched and validated — and it reframes B's premise.
 
-- **C1 Funding carry** — 8 trials. Registration to be written before first run.
-- **C2 Cross-sectional / relative value** — 8 trials. Market-neutral by
+**ORDER REVISED 2026-07-27 after the funding check.** Measured on the perp trade
+set, shorts EARN 0.0061R against a gross short edge of +0.1625R — funding is
+**3.8%** of the short edge, not its source. Funding also nearly cancels at the
+portfolio level (+0.0026R net) because the book is ~50/50 long/short. So the
+disentanglement question is answered and C1 is no longer the result that
+reframes everything. Cross-sectional runs first.
+
+- **C1 Cross-sectional / relative value** — 8 trials. Market-neutral by
   construction, so it does not fail the way Turtle Soup failed in 2021–22.
+- **C2 Funding carry** — 8 trials. Still worth testing as a standalone
+  strategy, no longer first.
 - **C3 Volatility regime / breakout** — 8 trials.
 - **C4 Microstructure** — only if data cost is acceptable.
 

@@ -115,13 +115,17 @@ check("a true zero-width entry stop is still rejected", r['n'] == 0)
 print("\n[3] Fees split across the partial and remainder legs")
 # ============================================================
 cfg_f = StrategyConfig()
+# A3: a market entry pays taker, and each leg crosses a half-spread.
+ENTRY_RATE = cfg_f.taker_fee if (cfg_f.entry_is_taker
+                                 and not cfg_f.backtest_limit_fills) else cfg_f.maker_fee
+HALF_SP = cfg_f.spread_half_pct
 t = mk(result='TP', partial_frac=0.5, partial_price=101.0)
 t.stop_loss = t.orig_stop_loss
 r = bt.execute([t], TS, cfg_f, start=500.0)
 rec = r['recs'][0]
 size = rec['notional'] / t.entry_price
-expected = (size * t.entry_price) * cfg_f.maker_fee + (
-    0.5 * size * 101.0 + 0.5 * size * t.exit_price) * cfg_f.taker_fee
+expected = (size * t.entry_price) * (ENTRY_RATE + HALF_SP) + (
+    0.5 * size * 101.0 + 0.5 * size * t.exit_price) * (cfg_f.taker_fee + HALF_SP)
 check("exit fee charged on both fill prices, not just the final one",
       approx(r['fees'], expected, 1e-9),
       f"${r['fees']:.6f} vs ${expected:.6f}")
@@ -129,9 +133,15 @@ check("exit fee charged on both fill prices, not just the final one",
 t_np = mk(result='TP')
 r_np = bt.execute([t_np], TS, cfg_f, start=500.0)
 size_np = r_np['recs'][0]['notional'] / t_np.entry_price
-exp_np = (size_np * t_np.entry_price) * cfg_f.maker_fee + \
-         (size_np * t_np.exit_price) * cfg_f.taker_fee
-check("no-partial fee path unchanged", approx(r_np['fees'], exp_np, 1e-9))
+exp_np = (size_np * t_np.entry_price) * (ENTRY_RATE + HALF_SP) + \
+         (size_np * t_np.exit_price) * (cfg_f.taker_fee + HALF_SP)
+check("no-partial fee path uses the same rates", approx(r_np['fees'], exp_np, 1e-9))
+# A market entry must cost strictly more than the old maker-charged model.
+old_model = (size_np * t_np.entry_price) * cfg_f.maker_fee + \
+            (size_np * t_np.exit_price) * cfg_f.taker_fee
+check("A3: market entry + spread costs more than the old maker model",
+      r_np['fees'] > old_model,
+      f"${r_np['fees']:.6f} vs old ${old_model:.6f}")
 
 # ============================================================
 print("\n[4] wr vs wr_pnl reporting")

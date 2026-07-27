@@ -24,7 +24,12 @@ from datetime import datetime, timezone
 import pandas as pd
 import requests
 
-BASE = "https://api.binance.com/api/v3/klines"
+SPOT_BASE = "https://api.binance.com/api/v3/klines"
+# USD-M perpetual klines. A futures bot trades THESE, not spot: the mean
+# basis is only ~0.02%, but individual wick differences reach 1-3%, and this
+# strategy triggers on wick touches (sweeps, stop hits, limit fills).
+FUT_BASE = "https://fapi.binance.com/fapi/v1/klines"
+BASE = SPOT_BASE
 LIMIT = 1000  # max rows per request
 
 INTERVALS = {
@@ -39,7 +44,8 @@ def to_ms(date_str):
                .replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
-def fetch_klines(symbol, interval, start_ms, end_ms, session, pause=0.25):
+def fetch_klines(symbol, interval, start_ms, end_ms, session, pause=0.25,
+                 base=None):
     """Page through klines. Binance returns at most LIMIT rows per call."""
     rows, cursor, empty_pages = [], start_ms, 0
 
@@ -48,7 +54,7 @@ def fetch_klines(symbol, interval, start_ms, end_ms, session, pause=0.25):
                   "startTime": cursor, "endTime": end_ms, "limit": LIMIT}
         for attempt in range(5):
             try:
-                r = session.get(BASE, params=params, timeout=20)
+                r = session.get(base or BASE, params=params, timeout=20)
                 if r.status_code == 429:            # rate limited
                     wait = int(r.headers.get("Retry-After", 60))
                     print(f"    rate limited, sleeping {wait}s")
@@ -128,10 +134,15 @@ def main():
     ap.add_argument("--start", default="2021-01-01")
     ap.add_argument("--end", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     ap.add_argument("--outdir", default="data")
+    ap.add_argument("--market", default="spot", choices=["spot", "futures"],
+                    help="futures = USD-M perpetual klines")
+    ap.add_argument("--suffix", default="",
+                    help="filename suffix, e.g. _perp")
     args = ap.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
     start_ms, end_ms = to_ms(args.start), to_ms(args.end)
+    base = FUT_BASE if args.market == "futures" else SPOT_BASE
     session = requests.Session()
     session.headers.update({"User-Agent": "ts-bot-backtest/1.0"})
 
@@ -141,10 +152,11 @@ def main():
             api_iv, file_iv = INTERVALS[iv]
             out = os.path.join(args.outdir,
                                f"{symbol.lower()}_{file_iv}_"
-                               f"{args.start[:4]}_{args.end[:4]}.csv")
+                               f"{args.start[:4]}_{args.end[:4]}{args.suffix}.csv")
             print(f"\n{symbol} {api_iv}  ->  {out}")
             try:
-                rows = fetch_klines(symbol, api_iv, start_ms, end_ms, session)
+                rows = fetch_klines(symbol, api_iv, start_ms, end_ms, session,
+                                    base=base)
                 df = to_frame(rows)
                 issues = validate(df, symbol, api_iv)
                 if issues:

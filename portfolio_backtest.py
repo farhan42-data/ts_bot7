@@ -45,6 +45,64 @@ DEFAULT_SYMBOLS = ['btcusdt', 'ethusdt', 'bnbusdt', 'solusdt',
                    'xrpusdt', 'adausdt', 'dogeusdt']
 
 
+_FUNDING_CACHE = {}
+
+
+def load_funding(symbol):
+    """
+    Perp funding settlements: (timestamp_ms, rate) sorted ascending.
+
+    Positive rate = longs pay shorts. Returns empty arrays if the file is
+    missing, in which case funding is silently zero — callers should check.
+    """
+    if symbol in _FUNDING_CACHE:
+        return _FUNDING_CACHE[symbol]
+    path = f'data/{symbol}_funding.csv'
+    if not os.path.exists(path):
+        _FUNDING_CACHE[symbol] = (np.array([]), np.array([]))
+        return _FUNDING_CACHE[symbol]
+    d = pd.read_csv(path)
+    # Binance stamps some settlements a couple of milliseconds past the hour, so
+    # the column mixes "…00:00:00+00:00" and "…00:00:00.002000+00:00".
+    ts = (pd.to_datetime(d['timestamp'], utc=True, format='ISO8601')
+          .astype('int64') // 10 ** 6).to_numpy()
+    _FUNDING_CACHE[symbol] = (ts, d['rate'].to_numpy(float))
+    return _FUNDING_CACHE[symbol]
+
+
+def funding_cost(symbol, direction, notional, entry_ts, exit_ts,
+                 partial_ts=None, partial_frac=0.0):
+    """
+    Funding paid over the life of a position, in quote currency.
+
+    Charged at every 8h settlement strictly inside (entry_ts, exit_ts]. A LONG
+    pays notional*rate when the rate is positive; a SHORT receives it. When a
+    partial exit has already reduced the position, the remaining settlements
+    accrue on the smaller notional — modelling this matters because the runner
+    is held longest and would otherwise be over-charged.
+
+    Sign convention: the returned value is a COST (subtract from PnL). It is
+    negative when the position earns funding.
+    """
+    ts, rate = load_funding(symbol)
+    if len(ts) == 0 or exit_ts <= entry_ts:
+        return 0.0
+    lo = np.searchsorted(ts, entry_ts, side='right')
+    hi = np.searchsorted(ts, exit_ts, side='right')
+    if hi <= lo:
+        return 0.0
+    sign = 1.0 if direction == 'LONG' else -1.0
+
+    if partial_ts is None or partial_frac <= 0:
+        return float(sign * notional * rate[lo:hi].sum())
+
+    mid = np.searchsorted(ts, partial_ts, side='right')
+    mid = min(max(mid, lo), hi)
+    full_leg = rate[lo:mid].sum() * notional
+    rest_leg = rate[mid:hi].sum() * notional * (1.0 - partial_frac)
+    return float(sign * (full_leg + rest_leg))
+
+
 def load_candidates(symbol, cfg, start, end):
     """Run the engine for one symbol and return its trades as timeline events."""
     ltf_df = bt.slice_range(bt.load_bars(f'data/{symbol}_15m_2021_2026.csv'), start, end)
@@ -65,10 +123,12 @@ def load_candidates(symbol, cfg, start, end):
         if not (cfg.min_sl_distance_pct <= sl_pct <= cfg.max_sl_distance_pct):
             continue
         xb = t.exit_bar if t.exit_bar >= 0 else len(ts) - 1
+        pb_ = t.partial_bar if getattr(t, 'partial_bar', -1) >= 0 else -1
         out.append(dict(
             symbol=symbol,
             direction='LONG' if t.direction == Direction.LONG else 'SHORT',
             entry_ts=int(ts[t.entry_bar]), exit_ts=int(ts[min(xb, len(ts) - 1)]),
+            partial_ts=int(ts[min(pb_, len(ts) - 1)]) if pb_ >= 0 else -1,
             entry_price=t.entry_price, sl_dist=sl_dist, sl_pct=sl_pct,
             realized_r=t.realized_r, result=t.result,
             partial_frac=t.partial_frac, partial_price=t.partial_exit_price,
@@ -77,8 +137,21 @@ def load_candidates(symbol, cfg, start, end):
     return out
 
 
+def liquidation_distance_pct(leverage, maint_margin_rate=0.005):
+    """
+    Approximate distance from entry to liquidation, as a fraction of entry.
+
+    Isolated margin, ignoring fees: initial margin is 1/leverage of notional and
+    is exhausted once the adverse move consumes it down to the maintenance
+    margin. Binance USD-M maintenance is 0.4-0.5% in the lowest brackets for
+    majors; 0.5% is used as the conservative default.
+    """
+    return max(1.0 / leverage - maint_margin_rate, 1e-9)
+
+
 def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
-             use_throttles=True, fees=True, per_symbol_cap=None):
+             use_throttles=True, fees=True, per_symbol_cap=None,
+             funding=False, leverage=None, gap_slippage=0.0):
     """
     Event-driven single-balance simulation.
 
@@ -100,8 +173,11 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
 
     taken = capped = 0
     rej_capital = rej_minnotional = rej_concurrent = rej_daily = 0
-    rej_dirrisk = dir_shrunk = 0
+    rej_dirrisk = dir_shrunk = rej_liquidation = 0
     fee_total = 0.0
+    funding_total = 0.0
+    max_liq_breach = 0.0
+    liq_breaches = 0
     recs = []
     # Exposure instrumentation — answers whether correlated concentration
     # actually occurs, rather than assuming it does.
@@ -109,9 +185,23 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
     open_positions = {}   # seq -> position, for live exposure accounting
 
     def close_position(pos):
-        nonlocal balance, committed, consec, day_pnl, peak, fee_total
+        nonlocal balance, committed, consec, day_pnl, peak, fee_total, funding_total
         gross = pos['realized_r'] * pos['risk']
+        if gap_slippage and pos['realized_r'] <= -0.999:
+            # A stop that gaps through fills worse than the stop price. On spot
+            # the position simply exits; on futures the loss can exceed 1R and
+            # eats margin, so it must be modelled explicitly.
+            gross -= gap_slippage * pos['risk']
+        fund = 0.0
+        if funding:
+            fund = funding_cost(
+                pos['symbol'], pos['direction'], pos['notional'],
+                pos['entry_ts'], pos['exit_ts'],
+                pos.get('partial_ts', -1) if pos.get('partial_ts', -1) > 0 else None,
+                pos.get('partial_frac', 0.0))
+            funding_total += fund
         fee = pos['fee_exit'] if fees else 0.0
+        fee += fund
         # Cash flow at close covers the exit leg only — the entry fee already
         # left the account at entry. The REPORTED pnl attributes both legs to
         # the trade, so sum(recorded pnl) == balance - start.
@@ -175,8 +265,12 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
 
         # Spot: only uncommitted cash can be deployed.
         free = balance - committed
+        lev = leverage if leverage is not None else cfg.max_leverage
         if cfg.execution_mode == 'futures':
-            room = balance * cfg.max_leverage - committed
+            # Aggregate initial margin across concurrent positions must fit the
+            # account: sum(notional)/leverage <= equity, i.e. sum(notional) <=
+            # equity*leverage. `committed` already carries the open notional.
+            room = balance * lev - committed
         else:
             room = min(free, balance * cfg.max_notional_frac)
 
@@ -214,6 +308,17 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
         if notional < min_notional:
             rej_minnotional += 1
             continue
+
+        # Liquidation must sit BEYOND the stop, or the exchange closes the
+        # position before the strategy does. Checked per position at the
+        # effective leverage of THIS position (notional / margin committed).
+        if cfg.execution_mode == 'futures':
+            liq_pct = liquidation_distance_pct(lev)
+            if c['sl_pct'] >= liq_pct:
+                liq_breaches += 1
+                max_liq_breach = max(max_liq_breach, c['sl_pct'] / liq_pct)
+                rej_liquidation += 1
+                continue
 
         fee_entry = notional * cfg.maker_fee if fees else 0.0
         exit_notional = ((c['partial_frac'] * size * c['partial_price'])
@@ -269,6 +374,8 @@ def simulate(cands, cfg, start=500.0, max_concurrent=8, min_notional=5.0,
                 rej_capital=rej_capital, rej_minnotional=rej_minnotional,
                 rej_concurrent=rej_concurrent, rej_daily=rej_daily,
                 rej_dirrisk=rej_dirrisk, dir_shrunk=dir_shrunk,
+                rej_liquidation=rej_liquidation, funding=funding_total,
+                liq_breaches=liq_breaches, max_liq_breach=max_liq_breach,
                 candidates=len(cands))
 
 
@@ -358,6 +465,7 @@ def main():
     print(f"    rejected: capital {r['rej_capital']}  min-notional "
           f"{r['rej_minnotional']}  concurrent {r['rej_concurrent']}  "
           f"daily-stop {r['rej_daily']}  dir-risk {r['rej_dirrisk']}  "
+          f"liq-unsafe {r.get('rej_liquidation', 0)}  "
           f"| notional-capped {r['capped']}  dir-shrunk {r['dir_shrunk']}  "
           f"fees ${r['fees']:.2f}")
     took = r['n'] / r['candidates'] * 100 if r['candidates'] else 0

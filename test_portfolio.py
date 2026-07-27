@@ -208,6 +208,100 @@ check("futures allows committed > 100% of equity",
       rf['exposure']['notional_max'] > 1.0, f"max {rf['exposure']['notional_max']:.2f}x")
 
 # ============================================================
+print("\n[7] Funding cost model")
+# ============================================================
+H8 = 8 * 3600 * 1000
+T0 = 1_609_459_200_000        # 2021-01-01 00:00 UTC, a settlement boundary
+
+# Inject a synthetic funding series: +0.01% every 8h.
+pb._FUNDING_CACHE['TESTSYM'] = (
+    np.array([T0 + i * H8 for i in range(10)], dtype=np.int64),
+    np.full(10, 0.0001))
+
+# Position spanning 3 settlements on $1000 notional at +0.01% each.
+c = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0, T0 + 3 * H8 + 1)
+check("LONG pays funding when the rate is positive", approx(c, 3 * 0.0001 * 1000.0),
+      f"${c:.4f} (3 settlements x 0.01% x $1000)")
+
+c = pb.funding_cost('TESTSYM', 'SHORT', 1000.0, T0, T0 + 3 * H8 + 1)
+check("SHORT receives the same amount", approx(c, -3 * 0.0001 * 1000.0), f"${c:.4f}")
+
+c = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0 + 1, T0 + H8 - 1)
+check("position closed before any settlement pays nothing", approx(c, 0.0))
+
+c = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0, T0)
+check("zero-duration position pays nothing", approx(c, 0.0))
+
+# Settlement exactly at entry is not charged; exactly at exit is.
+c = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0, T0 + H8)
+check("settlement at the exit boundary is charged once",
+      approx(c, 0.0001 * 1000.0), f"${c:.4f}")
+
+# A partial exit halves the notional for later settlements.
+full = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0, T0 + 4 * H8 + 1)
+part = pb.funding_cost('TESTSYM', 'LONG', 1000.0, T0, T0 + 4 * H8 + 1,
+                       partial_ts=T0 + 2 * H8 + 1, partial_frac=0.5)
+check("partial exit reduces later funding", part < full, f"${part:.4f} < ${full:.4f}")
+check("partial funding = 2 full + 2 half settlements",
+      approx(part, (2 * 0.0001 * 1000.0) + (2 * 0.0001 * 500.0)), f"${part:.4f}")
+
+# Negative rates flip the sign.
+pb._FUNDING_CACHE['NEGSYM'] = (
+    np.array([T0 + i * H8 for i in range(5)], dtype=np.int64),
+    np.full(5, -0.0002))
+c = pb.funding_cost('NEGSYM', 'LONG', 1000.0, T0, T0 + 2 * H8 + 1)
+check("LONG EARNS funding when the rate is negative", c < 0, f"${c:.4f}")
+
+# Missing data must be silent zero, not a crash.
+c = pb.funding_cost('NOSUCHSYM', 'LONG', 1000.0, T0, T0 + 5 * H8)
+check("missing funding file yields zero, no crash", approx(c, 0.0))
+
+# Real data sanity.
+ts_r, rt_r = pb.load_funding('btcusdt')
+check("real BTC funding loaded", len(ts_r) > 5000, f"{len(ts_r)} settlements")
+if len(ts_r) > 1:
+    gaps = np.diff(ts_r)
+    check("settlements are ~8h apart",
+          abs(np.median(gaps) - H8) < 60_000, f"median {np.median(gaps)/3600000:.2f}h")
+    check("rates are plausible", np.abs(rt_r).max() < 0.05,
+          f"max |rate| {np.abs(rt_r).max():.5f}")
+
+# ============================================================
+print("\n[8] Liquidation distance and margin")
+# ============================================================
+check("1x liquidation is ~99.5% away",
+      approx(pb.liquidation_distance_pct(1.0), 1.0 - 0.005),
+      f"{pb.liquidation_distance_pct(1.0)*100:.2f}%")
+check("3x liquidation is ~32.8% away",
+      approx(pb.liquidation_distance_pct(3.0), 1/3 - 0.005),
+      f"{pb.liquidation_distance_pct(3.0)*100:.2f}%")
+check("20x liquidation is ~4.5% away — inside the 5% max stop band",
+      pb.liquidation_distance_pct(20.0) < cfg.max_sl_distance_pct,
+      f"{pb.liquidation_distance_pct(20.0)*100:.2f}% vs max stop "
+      f"{cfg.max_sl_distance_pct*100:.1f}%")
+check("liquidation distance shrinks with leverage",
+      pb.liquidation_distance_pct(1) > pb.liquidation_distance_pct(3)
+      > pb.liquidation_distance_pct(10))
+
+# At 3x, the widest allowed stop (5%) must still sit inside liquidation.
+check("at 3x the widest 5% stop is safe",
+      cfg.max_sl_distance_pct < pb.liquidation_distance_pct(3.0),
+      f"5.0% < {pb.liquidation_distance_pct(3.0)*100:.1f}%")
+
+# Futures margin: aggregate notional must fit balance*leverage.
+cfg_fut2 = StrategyConfig(); cfg_fut2.execution_mode = 'futures'
+cfg_fut2.max_directional_risk_frac = 0.0
+committed = 0.0
+for _ in range(10):
+    sz, rk, nt, rj = rl.size_position(BAL, 100.0, 99.5, cfg_fut2, committed=committed)
+    if rj:
+        break
+    committed += nt
+check("aggregate futures notional never exceeds balance*leverage",
+      committed <= BAL * cfg_fut2.max_leverage + 1e-9,
+      f"${committed:.2f} <= ${BAL*cfg_fut2.max_leverage:.2f}")
+
+# ============================================================
 print(f"\n{'='*60}\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILED:")

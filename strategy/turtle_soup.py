@@ -24,7 +24,7 @@ from features.market_structure import (
 )
 from features.equal_high_low import detect_equal_highs_lows
 from features.liquidity import (
-    build_liquidity_levels, detect_liquidity_sweeps,
+    build_liquidity_levels, detect_liquidity_sweeps, level_available,
     LiquidityLevel, LiquiditySweep,
 )
 from features.zones import compute_trailing_extremes, compute_premium_discount_zones
@@ -89,6 +89,8 @@ class Trade:
     orig_stop_loss: float = 0.0
     partial_frac: float = 0.0        # fraction closed at the partial level
     partial_exit_price: float = 0.0
+    partial_bar: int = -1        # bar the partial filled (funding accrues on the
+                                 # full notional only up to this point)
     moved_to_be: bool = False
     realized_r: float = 0.0          # total R achieved, partial + remainder
 
@@ -274,9 +276,10 @@ def find_liquidity_target(
 
     candidates = []
     for level in liq_levels:
-        if level.swept or level.bar_index >= bar_index:
-            continue
-        if level.bar_index < bar_index - config.liq_target_lookback:
+        # Availability is evaluated AS OF bar_index. Testing level.swept directly
+        # would use the end-of-run flag and hide ~97% of levels — see
+        # features.liquidity.level_available.
+        if not level_available(level, bar_index, config.liq_target_lookback):
             continue
         price = level.price
         if direction == Direction.LONG:
@@ -554,6 +557,7 @@ class TurtleSoupEngine:
                     if reached:
                         trade.partial_frac = cfg.partial_exit_frac
                         trade.partial_exit_price = lvl
+                        trade.partial_bar = i
                         if cfg.breakeven_after_partial and not tp_hit:
                             trade.stop_loss = trade.entry_price
                             trade.moved_to_be = True
@@ -998,8 +1002,10 @@ class TurtleSoupEngine:
         n = len(close)
         i = bar_index
 
-        liq_above = sum(1 for l in liq_levels if not l.swept and l.bar_index < i and l.price > close[i])
-        liq_below = sum(1 for l in liq_levels if not l.swept and l.bar_index < i and l.price < close[i])
+        liq_above = sum(1 for l in liq_levels
+                        if level_available(l, i) and l.price > close[i])
+        liq_below = sum(1 for l in liq_levels
+                        if level_available(l, i) and l.price < close[i])
 
         range_size = zones["range_size"][i] if i < len(zones["range_size"]) else 1
         if range_size > 0:

@@ -222,6 +222,63 @@ check("detect_all_pivots passes the flag through",
 
 
 # ============================================================
+print("\n[8] Liquidity level availability is evaluated as-of-bar")
+# ============================================================
+from features.liquidity import level_available, LiquidityLevel, detect_liquidity_sweeps
+
+lv = LiquidityLevel(price=100.0, level_type='swing_high', bar_index=10)
+check("level not yet formed is unavailable", not level_available(lv, 5))
+check("level formed earlier is available", level_available(lv, 50))
+check("level is unavailable on its own formation bar", not level_available(lv, 10))
+
+lv.swept = True
+lv.sweep_index = 40
+check("BUGFIX: a level swept LATER is still available now",
+      level_available(lv, 30), "sweep at 40, asked at 30")
+check("level is unavailable once swept", not level_available(lv, 41))
+check("unavailable exactly at the sweep bar boundary", level_available(lv, 40),
+      "sweep_index < bar_index, so bar 40 itself still sees it")
+
+check("lookback window enforced",
+      not level_available(lv, 30, lookback=5) and level_available(lv, 30, lookback=100))
+
+# A swept flag with no index must not silently hide the level.
+lv2 = LiquidityLevel(price=50.0, level_type='swing_low', bar_index=1)
+lv2.swept, lv2.sweep_index = True, -1
+check("swept=True with sweep_index=-1 does not hide the level",
+      level_available(lv2, 100), "defensive: -1 means 'index unknown'")
+
+# End-to-end: the fraction of levels visible must now DECAY with bar index
+# rather than being uniformly ~3%.
+lv_list = [LiquidityLevel(price=100 + i, level_type='swing_high', bar_index=i)
+           for i in range(0, 500, 5)]
+for k, l in enumerate(lv_list):
+    if k % 10 < 9:                     # 90% eventually swept
+        l.swept = True
+        l.sweep_index = l.bar_index + 300
+avail_early = sum(1 for l in lv_list if level_available(l, 200))
+formed_early = sum(1 for l in lv_list if l.bar_index < 200)
+swept_by_early = sum(1 for l in lv_list
+                     if l.swept and 0 <= l.sweep_index < 200)
+check("availability == formed minus already-swept, at that bar",
+      avail_early == formed_early - swept_by_early,
+      f"{avail_early} == {formed_early} - {swept_by_early}")
+
+# Hold the bar fixed and vary only WHEN the sweep happens.
+before = LiquidityLevel(price=1.0, level_type='swing_high', bar_index=10)
+before.swept, before.sweep_index = True, 150
+after = LiquidityLevel(price=1.0, level_type='swing_high', bar_index=10)
+after.swept, after.sweep_index = True, 250
+check("at bar 200: swept-at-150 hidden, swept-at-250 visible",
+      not level_available(before, 200) and level_available(after, 200),
+      "the end-of-run flag is identical for both; only the index separates them")
+
+old_style_early = sum(1 for l in lv_list if not l.swept and l.bar_index < 200)
+check("old end-of-run test hid most levels that were live at bar 200",
+      old_style_early < avail_early,
+      f"old {old_style_early} vs corrected {avail_early}")
+
+# ============================================================
 print(f"\n{'='*60}\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILED:")

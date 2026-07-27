@@ -28,6 +28,30 @@ class LiquidityLevel:
     sweep_index: int = -1
 
 
+def level_available(level, bar_index: int, lookback: int = None) -> bool:
+    """
+    Is this liquidity level usable as of bar_index?
+
+    detect_liquidity_sweeps() runs a single pass over the WHOLE series and leaves
+    `swept=True` on every level that is ever taken out. Consumers that later scan
+    the level list bar-by-bar must therefore not test `level.swept` directly —
+    that flag reflects the end of the run, so a level swept in 2025 would be
+    treated as unavailable in 2021. Over five years ~97% of levels end up swept,
+    which is why liquidity targeting fired on 1.3% of trades and the fixed-3R
+    fallback took the other 98.7%.
+
+    A level is available when it already existed, has not yet been swept AS OF
+    this bar, and is inside the lookback window.
+    """
+    if level.bar_index >= bar_index:
+        return False
+    if level.swept and level.sweep_index != -1 and level.sweep_index < bar_index:
+        return False
+    if lookback is not None and level.bar_index < bar_index - lookback:
+        return False
+    return True
+
+
 @dataclass
 class LiquiditySweep:
     """Represents a liquidity sweep event."""
@@ -248,7 +272,7 @@ def compute_liquidity_features(
     nearest_below = np.inf
 
     for lev in levels:
-        if lev.swept or lev.bar_index > bar_index or lev.bar_index < bar_index - lookback:
+        if not level_available(lev, bar_index, lookback):
             continue
 
         if lev.price > price:

@@ -1,3 +1,96 @@
+# Turtle Soup V9.2 — Portfolio reality, and the limit-order result
+
+## 1. The panel described capital nobody has
+
+Per-symbol backtests give every symbol a private $500. `portfolio_backtest.py`
+runs ONE balance: positions compete for the same capital, spot cash is actually
+consumed, a venue minimum notional applies, and throttles measure total-account
+drawdown.
+
+| | Return | Max DD | PF |
+|---|---|---|---|
+| 7 independent $500 accounts ($3,500 deployed) | +679.0% | — | — |
+| **One shared $500 account** | **+239.9%** | -32.7% | 1.13 |
+
+Only **34.1%** of the 11,260 candidates get taken; **7,081 are rejected for lack
+of free capital**. That rejection rate is the single biggest gap between the
+panel and reality.
+
+**This result leans on SOL.** Dropping it: +239.9% -> **+69.1%**, PF 1.13 ->
+1.07, and two years turn negative again. SOL appreciated ~170x in the period.
+
+### Sizing bug the per-symbol runs could not expose
+
+`size_position` was called with TOTAL balance at both call sites, never free
+capital. With `max_trades=8` that permits 8 x 95% = **760% of a spot account** —
+orders a venue would reject. Fixed: `size_position` now takes `committed`
+(open positions + resting orders, which reserve cash too).
+
+### Correlation
+
+Measured 15m return correlation across the 7 traded majors averages **0.63**
+(BTC-ETH 0.85), so simultaneous same-direction positions substantially stop
+together. Measured aggregate same-direction risk:
+
+| Mode | committed/equity | aggregate same-dir risk |
+|---|---|---|
+| spot | max 1.00 | max **4.80%** (p95 3.42%) |
+| futures 3x | max 3.00 | max **12.72%** (p95 7.30%) |
+
+In spot the capital constraint already bounds correlated risk at roughly
+`max_sl_distance_pct` of equity, so **no correlation mechanism is needed** —
+adding one would tune around a constraint the venue already enforces. In futures
+it is unbounded, and a **per-symbol cap does not help** (12.47% vs 12.72%),
+because the concentration is across *different* correlated symbols.
+
+Mechanism adopted: cap aggregate SAME-DIRECTION $ at risk, since at high
+correlation N positions are one event of size sum(risk). Set to
+`daily_loss_limit` so one correlated stop-out cannot exceed what the daily stop
+already tolerates — derived, not tuned. Futures 3x: DD -46.2% -> **-38.4%** at
+flat PF, same-dir risk 12.72% -> 5.46%. No-op in spot, as predicted.
+
+## 2. NEGATIVE RESULT: V9's headline change is harmful
+
+Limit fill / TTL / expiry are now simulated in the backtest.
+
+| Symbol | market PF | limit PF |
+|---|---|---|
+| BTC | 1.20 | **0.97** |
+| ETH | 1.13 | **0.88** |
+| SOL | 1.48 | **1.30** |
+| DOGE | 1.19 | **1.02** |
+
+4/4 worse, mean -0.21 PF, drawdown worse in all four. On BTC it turns +205.2%
+into **-11.0%**. Robust to offset (0.00%/0.02%) and TTL (8/24): PF 0.95-0.98
+throughout, so the damage is the **one-bar delay**, not the price offset.
+
+**Why.** `run_live` places the order only *after* the engine reports a breaker
+retest — after price has already touched the zone. The resting order then waits
+for a SECOND touch. It fills when price lingers or pushes through (the reversal
+failed) and misses the setups that reversed immediately. That is adverse
+selection, and it refutes the old "limit orders filter out the losing cohort"
+claim: over 1,682 placements the missed setups are the WINNING cohort.
+
+**Fix (not yet implemented in run_live):** arm the resting order when the
+breaker is DEFINED, so it fills on the FIRST touch. The backtest's market-entry
+path already models that (first touch, maker fee on entry) and is the PF 1.20
+number — conservative if anything, since it fills 0.02% worse than the zone.
+
+**Until that change lands, `entry_order_type = "LIMIT"` is the worse setting and
+it is what live runs.**
+
+## 3. Also in V9.2
+
+- RL scorer **disabled** (`rl_enabled=False`). ~238 real trades against the
+  ~1,100 needed to detect a +0.1R effect. Code left inert.
+- Partial exit at 1R **enabled**, breakeven move stays off.
+- Engine PnL now uses notional fees (maker in / taker out) instead of the
+  retracted `abs(pnl) * commission`.
+- Trade records carry `outcome` (WIN/LOSS) alongside `result` (exit reason), so
+  a fee-eaten TP no longer reads as a win; CSV gains MFE/MAE columns.
+
+---
+
 # Turtle Soup V9.1 — Look-ahead removal
 
 ## The signal chain was reading the future

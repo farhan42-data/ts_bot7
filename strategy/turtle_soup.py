@@ -149,6 +149,9 @@ class PipelineMetrics:
     entry_max_concurrent: int = 0
     entry_rl_rejected: int = 0
     entry_cooldown: int = 0
+    entry_limit_placed: int = 0
+    entry_limit_filled: int = 0
+    entry_limit_expired: int = 0
     entries_turtle_soup: int = 0
     entries_total: int = 0
     setups_expired: int = 0
@@ -495,6 +498,7 @@ class TurtleSoupEngine:
         metrics.total_bos = len(all_breaks)
 
         pending_setups: List[PendingSetup] = []
+        pending_orders: List[dict] = []      # resting limit orders (V9.2)
         trades: List[Trade] = []
         active_trades: List[Trade] = []
         last_entry_bar: Dict[str, int] = {}
@@ -578,11 +582,34 @@ class TurtleSoupEngine:
                         f = trade.partial_frac
                         trade.realized_r = f * p_r + (1.0 - f) * r_final
 
+                    # Gross, accounting for a partial slice if one filled.
+                    f = trade.partial_frac
                     if trade.direction == Direction.LONG:
-                        raw_pnl = (exit_price - trade.entry_price) * trade.position_size
+                        gross = (exit_price - trade.entry_price) * trade.position_size
+                        if f:
+                            gross = ((1 - f) * (exit_price - trade.entry_price)
+                                     + f * (trade.partial_exit_price - trade.entry_price)
+                                     ) * trade.position_size
                     else:
-                        raw_pnl = (trade.entry_price - exit_price) * trade.position_size
-                    raw_pnl -= abs(raw_pnl) * cfg.commission
+                        gross = (trade.entry_price - exit_price) * trade.position_size
+                        if f:
+                            gross = ((1 - f) * (trade.entry_price - exit_price)
+                                     + f * (trade.entry_price - trade.partial_exit_price)
+                                     ) * trade.position_size
+
+                    # Fees on NOTIONAL, maker in / taker out — matching
+                    # run_live.check_sl_tp and backtest_v9.execute. The old
+                    # `abs(pnl) * commission` understated cost by ~25x on the
+                    # trade set and is the reason the pre-V9 README figures were
+                    # what they were.
+                    entry_fee = (trade.entry_price * trade.position_size) * (
+                        cfg.maker_fee if cfg.entry_order_type == "LIMIT" else cfg.taker_fee)
+                    exit_notional = (f * trade.position_size * trade.partial_exit_price
+                                     if f else 0.0) \
+                        + (1 - f) * trade.position_size * exit_price
+                    exit_fee = exit_notional * (
+                        cfg.taker_fee if cfg.exit_order_type == "MARKET" else cfg.maker_fee)
+                    raw_pnl = gross - entry_fee - exit_fee
                     trade.pnl = raw_pnl
                     trade.pnl_pct = raw_pnl / (cfg.initial_balance * cfg.risk_per_trade)
                     trades.append(trade)
@@ -599,6 +626,12 @@ class TurtleSoupEngine:
                 else:
                     still_active.append(trade)
             active_trades = still_active
+
+            # ----- 0b. Resolve resting limit orders against this bar -----
+            pending_orders = self._resolve_pending_orders(
+                pending_orders, i, ltf_high, ltf_low, trades, active_trades,
+                last_entry_bar, metrics, ltf_close, atr, adx_arr, hist_vol,
+                structure, zones, cfg, liq_levels)
 
             at_max = len(active_trades) >= cfg.max_concurrent_trades
 
@@ -772,10 +805,11 @@ class TurtleSoupEngine:
                                 metrics.entry_rr_too_low += 1
                                 continue
 
-                            entered = self._create_trade(
-                                trades, active_trades, last_entry_bar, metrics,
+                            entered = self._enter_or_rest(
+                                pending_orders, trades, active_trades,
+                                last_entry_bar, metrics,
                                 Direction.LONG, i, entry_price, sl_price, tp_price,
-                                rr, target_type, StrategyType.TURTLE_SOUP,
+                                rr, target_type,
                                 ltf_close, ltf_high, ltf_low, atr, adx_arr, hist_vol,
                                 structure, zones, cfg,
                                 setup.displacement_size, setup.sweep_bar,
@@ -809,10 +843,11 @@ class TurtleSoupEngine:
                                 metrics.entry_rr_too_low += 1
                                 continue
 
-                            entered = self._create_trade(
-                                trades, active_trades, last_entry_bar, metrics,
+                            entered = self._enter_or_rest(
+                                pending_orders, trades, active_trades,
+                                last_entry_bar, metrics,
                                 Direction.SHORT, i, entry_price, sl_price, tp_price,
-                                rr, target_type, StrategyType.TURTLE_SOUP,
+                                rr, target_type,
                                 ltf_close, ltf_high, ltf_low, atr, adx_arr, hist_vol,
                                 structure, zones, cfg,
                                 setup.displacement_size, setup.sweep_bar,
@@ -858,6 +893,95 @@ class TurtleSoupEngine:
         logger.info(f"  Turtle Soup complete: {metrics.entries_total} entries")
         logger.info(f"\n{metrics.format_funnel()}")
         return trades, metrics
+
+    def _enter_or_rest(self, pending_orders, trades, active_trades, last_entry_bar,
+                       metrics, direction, bar_index, entry_price, sl_price,
+                       tp_price, rr, target_type, close, high, low, atr, adx,
+                       hist_vol, structure, zones, cfg, displacement_size,
+                       sweep_bar, sweep_type, bos_bar, breaker_bar, htf_bias_str,
+                       liq_levels):
+        """
+        Market path: enter immediately at the zone price (legacy behaviour).
+
+        Limit path (backtest_limit_fills): rest a maker order at the zone
+        instead, mirroring run_live.place_limit_order + process_pending_order.
+        The order is queued here and resolved on LATER bars only — the earliest
+        possible fill is bar_index+1, matching live, where the order is placed
+        after the signal bar closes.
+        """
+        if not getattr(cfg, 'backtest_limit_fills', False) or \
+                cfg.entry_order_type != "LIMIT":
+            return self._create_trade(
+                trades, active_trades, last_entry_bar, metrics, direction,
+                bar_index, entry_price, sl_price, tp_price, rr, target_type,
+                StrategyType.TURTLE_SOUP, close, high, low, atr, adx, hist_vol,
+                structure, zones, cfg, displacement_size, sweep_bar, sweep_type,
+                bos_bar, breaker_bar, htf_bias_str, liq_levels)
+
+        # Rest 0.02% inside the zone, as live does, and re-derive the target
+        # from the limit price so the RR is what actually gets traded.
+        off = cfg.limit_offset_ticks
+        limit_price = (entry_price * (1 - off) if direction == Direction.LONG
+                       else entry_price * (1 + off))
+        sl_dist = abs(limit_price - sl_price)
+        if sl_dist <= 0:
+            metrics.entry_sl_invalid += 1
+            return False
+        sl_pct = sl_dist / limit_price
+        if not (cfg.min_sl_distance_pct <= sl_pct <= cfg.max_sl_distance_pct):
+            metrics.entry_sl_invalid += 1
+            return False
+        tp = (limit_price + sl_dist * rr if direction == Direction.LONG
+              else limit_price - sl_dist * rr)
+
+        pending_orders.append(dict(
+            direction=direction, limit_price=limit_price, sl=sl_price, tp=tp,
+            rr=rr, target_type=target_type, displacement_size=displacement_size,
+            sweep_bar=sweep_bar, sweep_type=sweep_type, bos_bar=bos_bar,
+            breaker_bar=breaker_bar, htf_bias=htf_bias_str,
+            placed_bar=bar_index, bars_alive=0))
+        metrics.entry_limit_placed += 1
+        return True     # the setup is consumed either way
+
+    def _resolve_pending_orders(self, pending_orders, i, ltf_high, ltf_low,
+                                trades, active_trades, last_entry_bar, metrics,
+                                ltf_close, atr, adx_arr, hist_vol, structure,
+                                zones, cfg, liq_levels):
+        """
+        Fill or expire resting limit orders against bar i.
+
+        Fill rule matches run_live.process_pending_order: a LONG buy-limit fills
+        when the bar trades down through the price, a SHORT sell-limit when it
+        trades up through it. Wick touch counts — optimistic versus a real book,
+        where queue position decides an exact-touch fill.
+        """
+        if not pending_orders:
+            return pending_orders
+        still = []
+        for po in pending_orders:
+            lp = po['limit_price']
+            filled = (ltf_low[i] <= lp if po['direction'] == Direction.LONG
+                      else ltf_high[i] >= lp)
+            if filled:
+                if len(active_trades) >= cfg.max_concurrent_trades:
+                    metrics.entry_max_concurrent += 1
+                    continue
+                if self._create_trade(
+                        trades, active_trades, last_entry_bar, metrics,
+                        po['direction'], i, lp, po['sl'], po['tp'], po['rr'],
+                        po['target_type'], StrategyType.TURTLE_SOUP,
+                        ltf_close, ltf_high, ltf_low, atr, adx_arr, hist_vol,
+                        structure, zones, cfg, po['displacement_size'],
+                        po['sweep_bar'], po['sweep_type'], po['bos_bar'],
+                        po['breaker_bar'], po['htf_bias'], liq_levels):
+                    metrics.entry_limit_filled += 1
+                continue
+            po['bars_alive'] += 1
+            if po['bars_alive'] >= cfg.limit_order_ttl_bars:
+                metrics.entry_limit_expired += 1
+            else:
+                still.append(po)
+        return still
 
     def _create_trade(
         self, trades, active_trades, last_entry_bar, metrics,

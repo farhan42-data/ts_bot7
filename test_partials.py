@@ -170,6 +170,7 @@ for i in range(len(hh)):
         hh[i] = h[s].max(); hl[i] = l[s].min()
 
 base = StrategyConfig(); base.initial_balance = 500.0
+base.partial_exit_r = 0.0        # explicit: do not inherit the shipped default
 part = StrategyConfig(); part.initial_balance = 500.0
 part.partial_exit_r = 1.0; part.partial_exit_frac = 0.5
 part.breakeven_after_partial = True

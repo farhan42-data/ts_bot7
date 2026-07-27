@@ -73,7 +73,8 @@ def discord_send_csv(state):
     writer.writerow([])
     writer.writerow([
         "Status", "Symbol", "Direction", "Strategy", "Signal Entry", "Actual Entry",
-        "SL", "TP", "Exit Price", "PnL ($)", "Result", "Risk ($)", "RR",
+        "SL", "TP", "Exit Price", "PnL ($)", "Exit Reason", "Outcome",
+        "MFE (R)", "MAE (R)", "Risk ($)", "RR",
         "HTF Bias", "RL Confidence", "Entry Time", "Exit Time"
     ])
     for t in completed:
@@ -82,7 +83,8 @@ def discord_send_csv(state):
             t.get("strategy", ""), t.get("signal_entry", ""),
             t.get("entry_price", ""), t.get("stop_loss", ""),
             t.get("take_profit", ""), t.get("exit_price", ""),
-            t.get("pnl", ""), t.get("result", ""),
+            t.get("pnl", ""), t.get("result", ""), t.get("outcome", ""),
+            t.get("mfe_R", ""), t.get("mae_R", ""),
             t.get("risk_amount", ""), t.get("target_rr", ""),
             t.get("htf_bias", ""), t.get("rl_confidence", ""),
             t.get("entry_time", ""), t.get("exit_time", ""),
@@ -92,7 +94,8 @@ def discord_send_csv(state):
             "OPEN", pos.get("symbol", sym), pos.get("direction", ""),
             pos.get("strategy", ""), pos.get("signal_entry", ""),
             pos.get("entry_price", ""), pos.get("stop_loss", ""),
-            pos.get("take_profit", ""), "", "", "OPEN",
+            pos.get("take_profit", ""), "", "", "OPEN", "",
+            pos.get("mfe", ""), pos.get("mae", ""),
             pos.get("risk_amount", ""), pos.get("target_rr", ""),
             pos.get("htf_bias", ""), pos.get("rl_confidence", ""),
             pos.get("entry_time", ""), "",
@@ -314,16 +317,47 @@ def risk_multiplier(state, config):
     return m, ("+".join(why) if why else "full")
 
 
-def size_position(balance, entry, sl, config, risk_mult=1.0):
+def committed_notional(state):
+    """Capital already spoken for: open positions plus resting limit orders.
+
+    A resting buy-limit reserves cash on a real venue exactly as a filled
+    position does, so both count against free capital.
     """
-    V9 sizing. Returns (position_size, risk_amount, notional, reason_or_None).
+    tot = sum(float(p.get("notional", 0.0) or 0.0)
+              for p in state.get("positions", {}).values())
+    tot += sum(float(o.get("notional", 0.0) or 0.0)
+               for o in state.get("pending_orders", {}).values())
+    return tot
 
-    Two constraints, whichever binds first:
-      1. risk budget      -> size = (balance * risk% * throttle) / sl_distance
-      2. venue capacity   -> notional <= balance * (max_notional_frac | max_leverage)
 
-    On spot the capacity cap is the dominant constraint for tight stops, and that
-    is deliberate: it shrinks exactly the trades whose sizing would otherwise blow up.
+def open_directional_risk(state, direction):
+    """Sum of $ at risk across same-direction open positions and resting orders."""
+    r = sum(float(p.get("risk_amount", 0.0) or 0.0)
+            for p in state.get("positions", {}).values()
+            if p.get("direction") == direction)
+    r += sum(float(o.get("risk_amount", 0.0) or 0.0)
+             for o in state.get("pending_orders", {}).values()
+             if o.get("direction") == direction)
+    return r
+
+
+def size_position(balance, entry, sl, config, risk_mult=1.0,
+                  committed=0.0, open_dir_risk=0.0, min_notional=5.0):
+    """
+    V9.2 sizing. Returns (position_size, risk_amount, notional, reason_or_None).
+
+    Constraints, whichever binds first:
+      1. risk budget    -> size = (balance * risk% * throttle) / sl_distance
+      2. FREE capital   -> notional <= balance - committed  (spot), and
+                           notional <= balance * max_notional_frac per position
+                           (futures: notional <= balance*max_leverage - committed)
+      3. correlated risk-> aggregate SAME-DIRECTION $ at risk stays within
+                           max_directional_risk_frac of balance
+
+    `committed` is the notional already tied up in open positions and resting
+    orders. Before V9.2 this argument did not exist and the cap was applied
+    against TOTAL balance per position, so with max_trades=8 the bot could
+    commit 8 x 95% = 760% of a spot account — orders a venue would reject.
     """
     sl_distance = abs(entry - sl)
     if sl_distance <= 0:
@@ -337,17 +371,36 @@ def size_position(balance, entry, sl, config, risk_mult=1.0):
 
     risk_amount = balance * config.risk_per_trade * risk_mult
     size = risk_amount / sl_distance
+    notional = size * entry
 
     if config.execution_mode == "futures":
-        max_notional = balance * config.max_leverage
+        room = balance * config.max_leverage - committed
     else:
-        max_notional = balance * config.max_notional_frac
+        room = min(balance - committed, balance * config.max_notional_frac)
 
-    notional = size * entry
-    if notional > max_notional:
-        size = max_notional / entry
-        notional = max_notional
+    if room <= 0:
+        return 0.0, 0.0, 0.0, "no_free_capital"
+
+    if notional > room:
+        size = room / entry
+        notional = room
         risk_amount = size * sl_distance      # true $ at risk after the cap
+
+    # Correlated positions stop together, so N same-direction trades are one
+    # event of size sum(risk). Bound that, not the number of symbols.
+    dir_cap = getattr(config, "max_directional_risk_frac", 0.0)
+    if dir_cap and dir_cap > 0:
+        room_risk = dir_cap * balance - open_dir_risk
+        if room_risk <= 0:
+            return 0.0, 0.0, 0.0, "directional_risk_full"
+        if risk_amount > room_risk:
+            scale = room_risk / risk_amount
+            size *= scale
+            notional *= scale
+            risk_amount = room_risk
+
+    if notional < min_notional:
+        return 0.0, 0.0, 0.0, f"below_min_notional_${notional:.2f}"
 
     return size, risk_amount, notional, None
 
@@ -360,7 +413,9 @@ def place_limit_order(state, symbol, trade, config, direction, bars_ago, risk_mu
     limit_price = entry * (1 - off) if direction == "LONG" else entry * (1 + off)
 
     size, risk_amount, notional, reject = size_position(
-        state["balance"], limit_price, trade.stop_loss, config, risk_mult)
+        state["balance"], limit_price, trade.stop_loss, config, risk_mult,
+        committed=committed_notional(state),
+        open_dir_risk=open_directional_risk(state, direction))
     if reject:
         return state, reject
 
@@ -520,6 +575,11 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
         if state["rl_trades_logged"] % 10 == 0:
             rl_scorer.save(RL_MODEL_FILE)
 
+    # `result` is the EXIT REASON (which level was touched). `outcome` is whether
+    # the trade made money. They can disagree: a TP whose gross is smaller than
+    # the round-trip fee closes at the target and still nets a loss. The win-rate
+    # counters above are driven by `outcome`, so reports must read that column,
+    # not `result`, or WR and the result column will contradict each other.
     trade_record = {
         **{k: v for k, v in pos.items() if k != "rl_features"},
         "exit_price": round(exit_price, 6),
@@ -527,6 +587,7 @@ def check_sl_tp(state, symbol, current_high, current_low, rl_scorer):
         "mfe_R": pos.get("mfe", 0.0),
         "mae_R": pos.get("mae", 0.0),
         "pnl": round(pnl, 2), "result": result,
+        "outcome": "WIN" if pnl > 0 else "LOSS",
         "exit_time": datetime.now(timezone.utc).isoformat(),
     }
     state["completed_trades"].append(trade_record)
@@ -631,7 +692,9 @@ def scan_for_entry(state, symbol, ltf_candles, htf_candles, config, max_trades, 
             state.setdefault("seen_signals", {})[symbol] = entry_ts
             continue
         size, risk_amount, notional, reject = size_position(
-            state["balance"], current_price, trade.stop_loss, config, risk_mult)
+            state["balance"], current_price, trade.stop_loss, config, risk_mult,
+            committed=committed_notional(state),
+            open_dir_risk=open_directional_risk(state, direction))
         state.setdefault("seen_signals", {})[symbol] = entry_ts
         if reject:
             continue

@@ -213,6 +213,8 @@ def main():
     ap.add_argument('--no-breakeven', action='store_true',
                     help='keep the original stop after a partial instead of moving to BE')
     ap.add_argument('--longs-only', action='store_true')
+    ap.add_argument('--limit-fills', action='store_true',
+                    help='simulate resting limit orders (fill on touch, TTL expiry)')
     ap.add_argument('--leaky-pivots', action='store_true',
                     help='restore the pre-V9.1 look-ahead pivot publishing (A/B only)')
     ap.add_argument('--no-throttles', action='store_true')
@@ -235,6 +237,8 @@ def main():
         cfg.partial_exit_frac = args.partial_frac
     if args.no_breakeven:
         cfg.breakeven_after_partial = False
+    if args.limit_fills:
+        cfg.backtest_limit_fills = True
     cfg.initial_balance = args.balance
 
     ltf_df = slice_range(load_bars(args.ltf), args.start, args.end)
@@ -257,6 +261,9 @@ def main():
               f"breakeven after={cfg.breakeven_after_partial}")
     if args.longs_only:
         print("     LONGS ONLY")
+    if cfg.backtest_limit_fills:
+        print(f"     LIMIT fills: offset {cfg.limit_offset_ticks:.4%} "
+              f"TTL {cfg.limit_order_ttl_bars} bars")
 
     ltf, htf = to_arrays(ltf_df), to_arrays(htf_df)
     trades, metrics = run_engine(ltf, htf, cfg)
@@ -264,6 +271,11 @@ def main():
         trades = [t for t in trades if t.direction == Direction.LONG]
     closed = [t for t in trades if t.result in ('TP', 'SL')]
     print(f"\nengine: {len(trades)} trades emitted, {len(closed)} closed TP/SL")
+    if cfg.backtest_limit_fills:
+        pl, fl, ex = (metrics.entry_limit_placed, metrics.entry_limit_filled,
+                      metrics.entry_limit_expired)
+        print(f"  limit orders: {pl} placed, {fl} filled, {ex} expired "
+              f"({fl/max(pl,1)*100:.1f}% fill rate)")
 
     r = execute(trades, ltf['ts'], cfg, start=args.balance,
                 use_throttles=not args.no_throttles, fees=not args.no_fees)

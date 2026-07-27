@@ -93,9 +93,33 @@ class StrategyConfig:
     # unestablished. Note also that limit-fill and TTL expiry are implemented
     # ONLY in run_live.py; backtest_v9.py enters at the breaker price on the
     # signal bar, so no backtest here validates the fill rate.
+    #
+    # MEASURED V9.2 — the live limit implementation is HARMFUL as written.
+    # run_live places the order only AFTER the engine reports a breaker retest,
+    # i.e. after price has already touched the zone. The resting order must then
+    # wait for a SECOND touch. That is adverse selection: it fills when price
+    # lingers or pushes through (the reversal failed) and misses the setups that
+    # reversed immediately, which are disproportionately the winners.
+    #   BTC  market PF 1.20 -> limit PF 0.97   ETH  1.13 -> 0.88
+    #   SOL  1.48 -> 1.30                      DOGE 1.19 -> 1.02
+    # 4/4 symbols worse, mean -0.21 PF, drawdown worse in all four. Robust to
+    # offset (0.00%/0.02%) and TTL (8/24 bars): PF 0.95-0.98 on BTC throughout,
+    # so it is the one-bar delay, not the price offset.
+    # This also refutes the old "limit orders filter out the losing cohort"
+    # claim: measured over 1,682 placements, the missed setups are the WINNING
+    # cohort.
+    # FIX: arm the resting order when the BREAKER IS DEFINED, so it fills on the
+    # FIRST touch of the zone, instead of after a retest has been reported. The
+    # backtest's market-entry path already models exactly that (first touch,
+    # maker fee on entry) and is the PF 1.20 number — if anything conservative,
+    # since it fills 0.02% worse than the zone.
     entry_order_type: str = "LIMIT"         # "LIMIT" (maker, no slip) | "MARKET" (legacy)
     limit_order_ttl_bars: int = 8           # cancel unfilled resting order after N LTF bars
     limit_offset_ticks: float = 0.0002      # place 0.02% inside the zone to improve fill odds
+    # Simulate resting limit orders in the BACKTEST (fill on wick touch,
+    # expire after limit_order_ttl_bars). Off by default so the historical
+    # market-entry baseline is reproducible; turn on to A/B the V9 entry.
+    backtest_limit_fills: bool = False
 
     # --- Fee model (Binance spot standard tier) ----------------------------
     maker_fee: float = 0.0002               # 0.02% — resting limit orders
@@ -140,10 +164,12 @@ class StrategyConfig:
     #   move stop to BE    -> PF -0.06 (5/7 WORSE); on BTC it beat baseline
     #                         in-sample (+42% vs +8%) then lost out-of-sample
     #                         (+78% vs +253%). Regime-dependent. Do not enable.
-    # So this is a variance/drawdown reduction, NOT an edge improvement. Left
-    # OFF by default: enabling it is a risk-preference decision, not a free win.
-    partial_exit_r: float = 0.0             # take partial at +N R (0 = off)
-    partial_exit_frac: float = 0.5          # fraction of the position to close
+    # This is a variance/drawdown reduction, NOT an edge improvement. Enabled
+    # deliberately: on a system with a -44% drawdown, -7.4pts of drawdown and
+    # -30% dispersion is worth a flat profit factor, because drawdown is what
+    # ends deployments.
+    partial_exit_r: float = 1.0             # take partial at +1R
+    partial_exit_frac: float = 0.5          # close half
     breakeven_after_partial: bool = False   # measured harmful out-of-sample
 
     # --- Instrumentation ---------------------------------------------------
@@ -153,6 +179,20 @@ class StrategyConfig:
 
     # Equity throttles (replay: maxDD -36.6% -> -22.7% on same signal set).
     # Position-count caps were tested and REJECTED: they cut PnL ~60% for ~12pts of DD.
+    # Correlation control. Measured 15m return correlation across the 7 traded
+    # majors averages 0.63 (BTC-ETH 0.85), so simultaneous same-direction
+    # positions substantially stop together — aggregate same-direction risk is
+    # the quantity that matters, not the number of symbols.
+    # Measured (7 symbols, one $500 account, 2021-01→2026-01):
+    #   spot    committed/equity max 1.00 -> aggregate same-dir risk max 4.80%
+    #   futures 3x committed/equity max 3.00 -> max 12.72% (p95 7.30%)
+    # A per-symbol cap of 2 barely moved futures (12.47%): concentration comes
+    # from different correlated symbols, so symbol counting is the wrong lever.
+    # Set to daily_loss_limit so one fully-correlated stop-out event cannot
+    # exceed what the daily stop already tolerates. In spot this is a no-op
+    # (capital already binds at 4.80%); in futures it is the binding constraint.
+    max_directional_risk_frac: float = 0.05
+
     daily_loss_limit: float = 0.05          # realized day PnL <= -5% of balance -> no new entries until next UTC day
     loss_streak_n: int = 3                  # after N consecutive SLs...
     loss_streak_mult: float = 0.5           # ...risk x0.5 until next win (worst observed streak: 12)
@@ -162,7 +202,19 @@ class StrategyConfig:
     dd_mult_2: float = 0.25
 
     # --- RL Confidence Scorer ---
-    rl_enabled: bool = True
+    # DISABLED (V9.1). The scorer is not repairable on any useful timeline, and
+    # while enabled it gates live entries with a filter no backtest here models.
+    #
+    # Sample-size reason: per-trade R has std ~1.7 on this system, so the standard
+    # error on a subset's expectancy is ~1.7/sqrt(n). Detecting a +0.1R improvement
+    # at 95% needs n ~ 1,100 trades. There are ~238 real closed trades, and the
+    # weights that exist were trained on ~464k replayed duplicates of them
+    # (record_trade ran inside engine.run() on every scan), so the existing model
+    # carries no usable signal either.
+    #
+    # Code is left in place and inert. Re-enabling requires ~1,100 real trades
+    # recorded through the fixed path, then a measured A/B — not a judgement call.
+    rl_enabled: bool = False
     rl_min_confidence: float = 0.3
     rl_learning_rate: float = 0.001
     rl_hidden_dim: int = 64

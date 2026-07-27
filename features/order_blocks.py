@@ -278,7 +278,13 @@ def compute_ob_features(
     bear_ob_count = 0
 
     for ob in active_obs:
-        if ob.mitigated:
+        # Mitigation must be evaluated AS OF bar_index. detect_order_blocks()
+        # marks `mitigated` in a single full-series pass, so testing the flag
+        # alone reads the end of the run and hides blocks that were still live
+        # here. Third instance of the bug class documented in
+        # docs/CAUSALITY.md; see features.liquidity.level_available.
+        if ob.mitigated and ob.mitigation_index != -1 \
+                and ob.mitigation_index <= bar_index:
             continue
         if ob.creation_index > bar_index:
             continue

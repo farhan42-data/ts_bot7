@@ -103,10 +103,18 @@ def funding_cost(symbol, direction, notional, entry_ts, exit_ts,
     return float(sign * (full_leg + rest_leg))
 
 
-def load_candidates(symbol, cfg, start, end):
-    """Run the engine for one symbol and return its trades as timeline events."""
-    ltf_df = bt.slice_range(bt.load_bars(f'data/{symbol}_15m_2021_2026.csv'), start, end)
-    htf_df = bt.slice_range(bt.load_bars(f'data/{symbol}_4hr_2021_2026.csv'), start, end)
+def load_candidates(symbol, cfg, start, end, suffix=''):
+    """
+    Run the engine for one symbol and return its trades as timeline events.
+
+    suffix='_perp' selects USD-M perpetual klines, which are the correct bars for
+    a futures bot: mean basis vs spot is only ~0.02%, but individual wick
+    differences reach 1-3% and this strategy triggers on wick touches.
+    """
+    ltf_df = bt.slice_range(bt.load_bars(
+        f'data/{symbol}_15m_2021_2026{suffix}.csv'), start, end)
+    htf_df = bt.slice_range(bt.load_bars(
+        f'data/{symbol}_4hr_2021_2026{suffix}.csv'), start, end)
     ltf, htf = bt.to_arrays(ltf_df), bt.to_arrays(htf_df)
     trades, _ = bt.run_engine(ltf, htf, cfg)
 

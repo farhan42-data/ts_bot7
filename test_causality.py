@@ -279,6 +279,38 @@ check("old end-of-run test hid most levels that were live at bar 200",
       f"old {old_style_early} vs corrected {avail_early}")
 
 # ============================================================
+print("\n[9] Order-block mitigation is as-of (third instance of the bug class)")
+# ============================================================
+from features.order_blocks import OrderBlock, OBBias, compute_ob_features
+
+def mk_ob(creation, mitigated_at):
+    ob = OrderBlock(bar_high=105.0, bar_low=95.0, bar_index=creation,
+                    bias=OBBias.BULLISH, creation_index=creation)
+    if mitigated_at is not None:
+        ob.mitigated = True
+        ob.mitigation_index = mitigated_at
+    return ob
+
+close_arr = np.full(400, 100.0)
+live = mk_ob(10, 300)      # mitigated LATER than the bar we ask about
+dead = mk_ob(10, 100)      # mitigated BEFORE it
+unborn = mk_ob(250, None)  # not created yet
+
+hi_arr = np.full(400, 101.0)
+lo_arr = np.full(400, 99.0)
+ctx_live = compute_ob_features(close_arr, hi_arr, lo_arr, [live], 200)
+ctx_dead = compute_ob_features(close_arr, hi_arr, lo_arr, [dead], 200)
+ctx_unborn = compute_ob_features(close_arr, hi_arr, lo_arr, [unborn], 200)
+
+def counted(ctx):
+    return any(v for k, v in ctx.items() if 'count' in k)
+
+check("BUGFIX: OB mitigated LATER still counts now", counted(ctx_live),
+      "end-of-run flag identical to the dead case; only the index separates them")
+check("OB mitigated EARLIER is excluded", not counted(ctx_dead))
+check("OB not yet created is excluded", not counted(ctx_unborn))
+
+# ============================================================
 print(f"\n{'='*60}\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILED:")

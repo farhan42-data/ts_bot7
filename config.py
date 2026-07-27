@@ -56,6 +56,12 @@ class StrategyConfig:
     max_risk_reward: float = 8.0
     fallback_risk_reward: float = 3.0
     liq_target_lookback: int = 200
+    # "closest_to_rr" = legacy: among qualifying liquidity levels, pick the one
+    # nearest target_risk_reward. That makes the lookup cosmetic — R stays ~3 even
+    # when a nearer pool qualifies, so the strategy's stated thesis never runs.
+    # "nearest" = pick the nearest qualifying opposing pool, so R is determined by
+    # measured distance. Workstream B tests the latter.
+    liq_target_mode: str = "closest_to_rr"
 
     # --- Risk management ---
     # V9: 3% nominal. Bounded in practice by max_notional_frac x sl_distance_pct,

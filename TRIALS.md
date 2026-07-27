@@ -30,10 +30,25 @@ count.
 |---|---|
 | Carried in from pre-program work (see below) | 46 |
 | Workstream A (measurement, no budget) | 0 |
-| Workstream B (budget 6) | 0 of 6 |
-| Workstream C (budget 8 per family) | 0 |
+| Workstream B (budget 6) | **6 of 6 — SPENT, FAILED** |
+| Workstream C1 (budget 8) | **8 of 8 — SPENT, FAILED DSR (passed null)** |
 | Workstream D (infrastructure, no budget) | 0 |
-| **CUMULATIVE** | **46** |
+| **CUMULATIVE** | **60** |
+
+## PROGRAM RESULTS SO FAR
+
+| Hypothesis | Null gate | Registered DSR gate | Verdict |
+|---|---|---|---|
+| Turtle Soup (baseline) | PASS (100th pct) | 0.16 — FAIL | real signal, selection-inflated config |
+| **B: structural targets** | n/a | **0.58 — FAIL** | correct implementation, no measurable improvement |
+| **C1: cross-sectional momentum** | **PASS (99.7th pct)** | **0.59 — FAIL** | real market-neutral signal, too few obs to clear |
+
+Three hypotheses, three real signals that each beat their null, none clearing the
+multiple-testing-corrected DSR ≥ 1.0 at achievable sample size. The common cause
+is observation count: the DSR bar at 52–60 trials needs a daily Sharpe near +0.063,
+and none of these strategies generates enough independent observations to estimate
+a Sharpe that precisely. This is a property of the sample, not a defect in any one
+strategy.
 
 ### Carried-in trials (46)
 
@@ -217,8 +232,17 @@ with that fixed `min_risk_reward = 2.5` now rejects the real target, whose media
 distance is 0.90R. Letting R be structurally determined should produce a
 different and better-founded system.
 
+**Registration clarification (before any B backtest ran).** The hypothesis needs
+a mechanism change, not just a swept parameter. Target selection sorted by
+`abs(rr - target_risk_reward)`, so it preferred whichever qualifying level sat
+nearest 3R — lowering `min_risk_reward` alone would leave R at ~3 and test almost
+nothing. Added `liq_target_mode='nearest'` (pick the nearest qualifying opposing
+pool) and hold it fixed across all 6 configs. This is the hypothesis mechanism,
+logged as a correctness prerequisite, not one of the 6 trials.
+
 **Configs (exactly 6, no follow-up grid):**
-`min_risk_reward` ∈ {0.5, 1.0, 1.5} × `partial_exit` ∈ {on, off}. All else frozen.
+`min_risk_reward` ∈ {0.5, 1.0, 1.5} × `partial_exit` ∈ {on, off}. All else frozen,
+`liq_target_mode='nearest'` throughout.
 
 **Data:** perp klines, futures 1×, funding on, risk 0.5%, 7 symbols.
 **Split:** train/inspect on 2021-01-01 → 2024-12-31. **2025-01-01 → 2026-01-31 held
@@ -245,8 +269,43 @@ portfolio level (+0.0026R net) because the book is ~50/50 long/short. So the
 disentanglement question is answered and C1 is no longer the result that
 reframes everything. Cross-sectional runs first.
 
-- **C1 Cross-sectional / relative value** — 8 trials. Market-neutral by
-  construction, so it does not fail the way Turtle Soup failed in 2021–22.
+### C1 — Cross-sectional momentum (registered 2026-07-27, before any backtest)
+
+**Hypothesis.** Cross-sectional momentum: rank a liquid perp universe by trailing
+return each rebalance, long the top tercile and short the bottom, equal-weight and
+dollar-neutral. Documented in crypto (Grobys & Sapkota 2019) and market-neutral by
+construction, so it does not depend on regime direction — the exact way Turtle Soup
+failed in 2021–22.
+
+**Universe (structural screen, never PnL):** USDT perpetuals listed before
+2021-01-01 with 24h quote volume > $20M → **20 symbols**. Fixed in advance:
+ETH BTC SOL ZEC XRP DOGE BNB AAVE LINK UNI ADA NEAR LTC AVAX BCH FIL XLM DOT ETC XMR.
+
+**Grid (exactly 8, no follow-up):**
+`lookback` ∈ {30, 90, 180, 360} 4h-bars (5d/15d/30d/60d) × `rebalance` ∈ {6, 42}
+4h-bars (1d/7d). Direction fixed = momentum. Tercile long/short (top/bottom ~6
+of 20), equal-weight, dollar-neutral.
+
+**Costs from trial one:** taker fees + 0.02% half-spread on every leg of every
+rebalance (turnover-based), plus funding on held positions. Impact ~0 at this size
+(A3).
+
+**Null gate (hard, matched to the 4h perp bars):** random long/short assignment
+with the SAME rebalance schedule, turnover and costs, many seeds. C1 must beat its
+own null's 95% interval on expR before anything else is reported. If it fails the
+null, it fails — regardless of PF.
+
+**Data split:** signal/inspect 2021-01-01 → 2024-12-31. HELD OUT 2025-01-01 →
+2026-01-31, evaluated exactly once.
+
+**Threshold:** DSR ≥ 1.0 on held-out data at the cumulative trial count
+(46 + 6 B + 8 C1 = 60), engine-level dispersion. Report Sharpe, expR, per-year,
+turnover and cost drag regardless.
+
+**On failure:** report and stop. Direction is NOT flipped to reversion — that
+would be a new registration with its own budget (a future C-family), and this one
+is recorded failed.
+
 - **C2 Funding carry** — 8 trials. Still worth testing as a standalone
   strategy, no longer first.
 - **C3 Volatility regime / breakout** — 8 trials.
@@ -273,3 +332,47 @@ Selecting the best family across C costs the count of families tested.
 |---|------|--------|------|---------------------|--------|
 | 1–16 | pre-ledger | carried | selection | engine grid: partial × entry × HTF | best daily Sharpe +0.0513, DSR 0.529 |
 | 17–46 | pre-ledger | carried | selection | sim grid: risk × leverage × dircap | best +2124.9% (3×), DSR 0.161 at 1× default |
+| 47–52 | 2026-07-27 | B | selection | nearest-pool targets: min_rr {0.5,1,1.5} × partial {on,off} | train best 0.5_True expR +0.1223 WR 45.5%; heldout DSR **0.58 FAIL** |
+| 53–60 | 2026-07-27 | C1 | selection | x-sectional momentum: lookback {30,90,180,360} × rebal {6,42} | null PASS 99.7th pct; train best 90_42 PF 1.42→1.37 OOS; DSR **0.59 FAIL** |
+
+## Workstream B — RESULT (FAILED, reported 2026-07-27)
+
+Nearest-pool targeting (`liq_target_mode='nearest'`) makes R structurally
+determined. It worked **mechanically exactly as hypothesised**: median realised R
+dropped from ~3.0 to ~1.0, win rate rose from 26.6% to **45.5%**, break-even math
+inverted. But per-trade expectancy is unchanged — train best +0.1223R vs the 3R
+baseline's +0.1273R — and it does not clear DSR.
+
+- Train (2021–2024), 6 configs: expR +0.097 to +0.122, PF 0.998–1.059.
+- Held out (2025–2026), train-selected config 0.5_True: expR **+0.1271**, PF
+  **1.067**, +20.1%, DD −14.6%. Consistent with train — a real, stable system.
+- DSR on held-out data (even the heldout-optimistic re-pick 1.0_True): **0.58**,
+  threshold 1.0 → **FAIL**.
+
+**Verdict: correct implementation of the strategy's own thesis, no measurable
+improvement over the arbitrary 3R target.** This retires the open question that
+has hung over the system since the swept bug: the liquidity-target thesis, once
+actually executed, is neither better nor worse than a fixed multiple. Per the
+pre-registration, direction is not tuned and no follow-up grid is run.
+
+## Workstream C1 — RESULT (FAILED DSR, PASSED null; reported 2026-07-27)
+
+Cross-sectional momentum on 20 pre-2021 liquid perps, dollar-neutral tercile
+long/short, full costs + funding.
+
+- **Null gate: PASS.** Real expR/rebalance +0.00775 sits at the **99.7th
+  percentile** of 300 random-assignment seeds (null 95% CI [−0.0093, +0.0060]).
+  The momentum ranking genuinely beats random ranking with identical mechanics.
+- Train best (lookback 90, weekly rebalance): Sharpe 0.125/rebalance, PF 1.42.
+- **Out-of-sample robustness is good:** the same 90_42 config gives PF 1.37,
+  Sharpe 0.124 on held-out 2025–2026 — the effect persists.
+- Cost/funding decomposition: gross +0.0085/rebalance, cost drag only
+  +0.0008 (funding nearly offsets fees on a market-neutral book). So this is a
+  price-momentum effect, not disguised funding capture.
+- DSR on held-out data: **0.59**, threshold 1.0 → **FAIL**.
+
+**Verdict: a real, out-of-sample-robust, market-neutral momentum signal that
+cannot clear the multiple-testing correction — because weekly rebalancing yields
+only ~200 train / ~54 held-out observations.** The signal is genuine; the sample
+is too small to certify it against 60 trials of selection pressure. Direction is
+not flipped to reversion (that would be a new registration).

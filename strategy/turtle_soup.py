@@ -302,7 +302,20 @@ def find_liquidity_target(
         return fallback_tp, "fixed_rr", rr
 
     # Prefer target closest to 1:3 RR
-    candidates.sort(key=lambda x: abs(x[2] - config.target_risk_reward))
+    # Target selection.
+    #
+    # "closest_to_rr" (legacy): pick the level nearest the fixed 3R target. This
+    # makes the liquidity lookup cosmetic — even when a nearer pool qualifies, the
+    # one closest to 3R wins, so R stays ~3 and the strategy's thesis never
+    # executes. Lowering min_risk_reward alone does NOT change this.
+    #
+    # "nearest" (Workstream B): pick the NEAREST qualifying opposing pool, which
+    # is what "price sweeps liquidity then runs to opposing liquidity" actually
+    # means. R becomes structurally determined by measured distance.
+    if getattr(config, 'liq_target_mode', 'closest_to_rr') == 'nearest':
+        candidates.sort(key=lambda x: x[2])
+    else:
+        candidates.sort(key=lambda x: abs(x[2] - config.target_risk_reward))
     return candidates[0]
 
 
